@@ -494,7 +494,7 @@ class YouTubeChatListener(threading.Thread):
             chat = None
             try:
                 logger.info("Connecting pytchat to YouTube video ID: %s", self.video_id)
-                chat = pytchat.create(video_id=self.video_id)
+                chat = pytchat.create(video_id=self.video_id, interruptable=False)
                 logger.info("pytchat connected! Listening for QNo+Answer comments (e.g. 1 A)...")
                 backoff = 3
                 while chat.is_alive() and not self.stop_event.is_set():
