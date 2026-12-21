@@ -1,810 +1,1070 @@
 #!/usr/bin/env python3
 """
-THAMIZHAN RAJ ACADEMY (@thamizhanraj) - TNPSC Live 200 MCQ streamer.
-
-Renders 1280x720 @ 24 fps frames with Pillow, pipes them (plus 48 kHz stereo audio)
-into FFmpeg, and either streams to YouTube over RTMP or writes test_preview.mp4.
-
-    python stream.py --test     # 3 questions -> test_preview.mp4, dummy leaderboard
-    python stream.py            # 200 fresh questions -> YouTube Live (needs secrets)
-
-Environment (normal mode):
-    YOUTUBE_STREAM_KEY   required, RTMP stream key
-    YOUTUBE_VIDEO_ID     optional, live video id used by pytchat (chat is skipped if unset)
-    CHAT_GRACE_SECONDS   optional, extra seconds after the countdown in which a chat
-                         comment still counts (viewer latency allowance, default 4)
+THAMIZHAN RAJ ACADEMY (@thamizhanraj)
+Automated TNPSC 9:16 Vertical Live Stream Engine (Python + Pillow + FFmpeg + pytchat)
 """
+
+from __future__ import annotations
 
 import argparse
 import json
-import math
+import logging
 import os
+import random
 import re
-import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
-import unicodedata
 import wave
-from collections import namedtuple
+from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
-from PIL import Image, ImageDraw, ImageFont, ImageOps, features
+from PIL import Image, ImageDraw, ImageFont, features
 
-# --------------------------------------------------------------------------- #
-# Configuration
-# --------------------------------------------------------------------------- #
+# ---------------------------------------------------------------------------
+# Configuration & Constants (9:16 Vertical Mobile-First)
+# ---------------------------------------------------------------------------
 BASE_DIR = Path(__file__).resolve().parent
-FONT_PATH = BASE_DIR / "assets" / "fonts" / "NotoSansTamil-Bold.ttf"
-TICK_PATH = BASE_DIR / "assets" / "sounds" / "tick_tock.wav"
-CHIME_PATH = BASE_DIR / "assets" / "sounds" / "chime.wav"
-INTRO_PATH = BASE_DIR / "assets" / "slides" / "intro_15s.png"
-OUTRO_PATH = BASE_DIR / "assets" / "slides" / "outro_15s.png"
-MASTER_PATH = BASE_DIR / "questions" / "master_questions.json"
-USED_PATH = BASE_DIR / "used_questions.json"
-TEST_OUTPUT = BASE_DIR / "test_preview.mp4"
+QUESTIONS_PATH = BASE_DIR / "questions" / "master_questions.json"
+USED_QUESTIONS_PATH = BASE_DIR / "used_questions.json"
 
-RTMP_BASE = "rtmp://a.rtmp.youtube.com/live2"
+FONT_PRIMARY_PATH = BASE_DIR / "assets" / "fonts" / "NotoSansTamil-Bold.ttf"
+SOUND_TICK_PATH = BASE_DIR / "assets" / "sounds" / "tick_tock.wav"
+SOUND_CHIME_PATH = BASE_DIR / "assets" / "sounds" / "chime.wav"
+SLIDE_INTRO_PATH = BASE_DIR / "assets" / "slides" / "intro_15s.png"
+SLIDE_OUTRO_PATH = BASE_DIR / "assets" / "slides" / "outro_15s.png"
 
-W, H, FPS = 1280, 720, 24
-AUDIO_RATE = 48000
-SAMPLES_PER_FRAME = AUDIO_RATE // FPS  # 2000 - exact at 24 fps
+WIDTH, HEIGHT = 720, 1280  # 9:16 vertical
+FPS = 24
+SAMPLE_RATE = 44100
 
 INTRO_SECONDS = 15
-OUTRO_SECONDS = 15
 COUNTDOWN_SECONDS = 12
 REVEAL_SECONDS = 5
-QUESTION_COUNT = 200
+OUTRO_SECONDS = 15
+
+DEFAULT_QUESTION_LIMIT = 500
 TEST_QUESTION_COUNT = 3
-CHAT_GRACE_SECONDS = float(os.environ.get("CHAT_GRACE_SECONDS", "4"))  # must stay < REVEAL_SECONDS
-BASE_POINTS = 10
-MAX_SPEED_BONUS = 10
+POINTS_PER_CORRECT = 1
 
-BRAND = "THAMIZHAN RAJ ACADEMY"
-HANDLE = "@thamizhanraj"
+BRAND_NAME = "THAMIZHAN RAJ ACADEMY"
+BRAND_HANDLE = "@thamizhanraj"
 
-# Palette
-MAROON = (38, 13, 25)          # #260D19
-NAVY = (16, 36, 84)
-NAVY_LIGHT = (28, 62, 132)
-NAVY_DARK = (14, 24, 52)
-YELLOW = (255, 214, 10)
-WHITE = (255, 255, 255)
-GREEN = (28, 165, 78)
-RED = (226, 58, 58)
-GREY = (160, 152, 166)
+# Brand Palette
+COLOR_BG = (38, 13, 25)            # #260D19 Dark maroon
+COLOR_BG_DARK = (24, 8, 16)        # Deeper maroon header/footer
+COLOR_NAVY = (15, 35, 66)          # #0F2342 Navy accent panel
+COLOR_NAVY_CARD = (20, 46, 84)     # Option card navy
+COLOR_NAVY_BORDER = (44, 84, 138)  # Panel border
+COLOR_YELLOW = (255, 212, 38)      # #FFD426 Bright yellow highlight
+COLOR_YELLOW_DIM = (212, 172, 24)  # Secondary gold
+COLOR_GREEN = (22, 163, 74)        # #16A34A Reveal correct green
+COLOR_GREEN_DARK = (15, 92, 44)    # Option reveal fill
+COLOR_WHITE = (255, 255, 255)      # Crisp white text
+COLOR_MUTED = (203, 213, 225)      # Soft slate-white
+COLOR_BAR_BG = (60, 26, 42)        # Progress bar track
+COLOR_RED = (239, 68, 68)          # Low-time countdown accent
 
-# Layout
-HEADER_H = 70
-LEFT_X0, LEFT_X1 = 24, 868
-CHIP_Y0, CHIP_Y1 = 82, 118
-Q_BOX = (LEFT_X0, 126, LEFT_X1, 306)
-OPT_Y0, OPT_H, OPT_GAP = 318, 72, 8
-LB_BOX = (892, 82, 1256, 630)
-LB_ROW_Y0, LB_ROW_H = 136, 46
-BAR_X0, BAR_X1, BAR_Y0, BAR_Y1 = 24, 1160, 650, 702
-TIMER_BOX = (1176, 650, 1256, 702)
+ANSWER_REGEX = re.compile(r"^\s*(?:option\s*)?([a-dA-D])\s*[\)\.\:\-]?\s*$")
+TAMIL_RUN_REGEX = re.compile(r"([\u0B80-\u0BFF]+)")
+HAS_RAQM = bool(features.check("raqm"))
 
-LETTERS = ["A", "B", "C", "D"]
-ANSWER_RE = re.compile(r"^\s*[\(\[]?\s*([ABCDabcd])\s*[\)\].:!]*\s*$")
-
-
-def log(msg):
-    print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+    datefmt="%H:%M:%S",
+)
+logger = logging.getLogger("tnpsc-live")
 
 
-# --------------------------------------------------------------------------- #
-# Fonts & text helpers
-# --------------------------------------------------------------------------- #
-class FontCache:
-    """Loads NotoSansTamil-Bold at any size, with the RAQM engine for correct Tamil shaping."""
-
-    def __init__(self):
-        self.cache = {}
-        self.path = self._find_font()
-        self.engine = ImageFont.Layout.BASIC
-        if features.check("raqm"):
-            self.engine = ImageFont.Layout.RAQM
-        elif self.path:
-            log("WARNING: Pillow has no RAQM support - Tamil vowel signs may render incorrectly. "
-                "Install libraqm0 + libfribidi0 (apt) and a recent Pillow wheel.")
-
-    @staticmethod
-    def _find_font():
-        candidates = [
-            FONT_PATH,
-            Path("/usr/share/fonts/truetype/noto/NotoSansTamil-Bold.ttf"),
-            Path("/usr/share/fonts/truetype/noto/NotoSansTamilUI-Bold.ttf"),
-            Path("/usr/share/fonts/truetype/lohit-tamil/Lohit-Tamil.ttf"),
-        ]
-        for c in candidates:
-            if c.exists():
-                if c != FONT_PATH:
-                    log(f"Using fallback font {c}")
-                return c
-        log(f"WARNING: {FONT_PATH} not found - Tamil text will NOT render correctly. "
-            "See assets/fonts/README.md.")
-        return None
-
-    def get(self, size):
-        size = int(size)
-        if size not in self.cache:
-            if self.path:
-                self.cache[size] = ImageFont.truetype(str(self.path), size, layout_engine=self.engine)
-            else:
-                self.cache[size] = ImageFont.load_default(size)
-        return self.cache[size]
+# ---------------------------------------------------------------------------
+# Dual-Font System (Tamil + Latin) & Mixed-Script Rendering
+# ---------------------------------------------------------------------------
+def resolve_tamil_font_path() -> Optional[Path]:
+    """Return the first available Tamil-capable font path."""
+    candidates = [
+        FONT_PRIMARY_PATH,
+        Path("/usr/share/fonts/truetype/noto/NotoSansTamil-Bold.ttf"),
+        Path("/usr/share/fonts/truetype/noto/NotoSansTamil-Regular.ttf"),
+        Path("/usr/share/fonts/opentype/noto/NotoSansTamil-Bold.otf"),
+        Path("/usr/share/fonts/truetype/lohit-tamil/Lohit-Tamil.ttf"),
+    ]
+    for path in candidates:
+        if path.exists():
+            return path
+    return None
 
 
-def _split_graphemes(word):
-    """Split into rough grapheme clusters (base char + combining marks) for emergency breaking."""
-    clusters = []
-    for ch in word:
-        if clusters and (unicodedata.category(ch).startswith("M") or ch in "\u200c\u200d"):
-            clusters[-1] += ch
+def resolve_latin_font_path() -> Optional[Path]:
+    """Return the first available bold Latin/ASCII font path."""
+    candidates = [
+        BASE_DIR / "assets" / "fonts" / "NotoSans-Bold.ttf",
+        Path("/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf"),
+        Path("/usr/share/fonts/truetype/liberation2/LiberationSans-Bold.ttf"),
+        Path("/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf"),
+        Path("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"),
+    ]
+    for path in candidates:
+        if path.exists():
+            return path
+    return None
+
+
+def load_font(font_path: Optional[Path], size: int) -> ImageFont.ImageFont:
+    """Load TrueType font with RAQM shaping when available for Tamil uyirmei glyphs."""
+    if font_path is not None:
+        kwargs = {}
+        if HAS_RAQM:
+            kwargs["layout_engine"] = ImageFont.Layout.RAQM
+        try:
+            return ImageFont.truetype(str(font_path), size=size, **kwargs)
+        except Exception as exc:
+            logger.warning("Failed to load font %s at size %d: %s", font_path, size, exc)
+    return ImageFont.load_default()
+
+
+def split_script_runs(text: str) -> List[Tuple[str, bool]]:
+    """Split text into [(segment, is_tamil), ...] preserving exact order."""
+    if not text:
+        return []
+    runs: List[Tuple[str, bool]] = []
+    for part in TAMIL_RUN_REGEX.split(text):
+        if not part:
+            continue
+        is_tamil = bool(TAMIL_RUN_REGEX.fullmatch(part))
+        runs.append((part, is_tamil))
+    return runs
+
+
+def measure_mixed_text(
+    draw: ImageDraw.ImageDraw,
+    text: str,
+    tamil_font: ImageFont.ImageFont,
+    latin_font: ImageFont.ImageFont,
+) -> int:
+    """Compute exact rendered pixel width across mixed Tamil + Latin script runs."""
+    total_w = 0
+    for seg, is_tamil in split_script_runs(text):
+        fnt = tamil_font if is_tamil else latin_font
+        total_w += int(draw.textlength(seg, font=fnt))
+    return total_w
+
+
+def draw_mixed_text(
+    draw: ImageDraw.ImageDraw,
+    xy: Tuple[int, int],
+    text: str,
+    tamil_font: ImageFont.ImageFont,
+    latin_font: ImageFont.ImageFont,
+    fill: Tuple[int, int, int],
+) -> int:
+    """Draw mixed Tamil + Latin text cleanly without tofu boxes, returning final x."""
+    x, y = xy
+    for seg, is_tamil in split_script_runs(text):
+        fnt = tamil_font if is_tamil else latin_font
+        draw.text((x, y), seg, font=fnt, fill=fill)
+        x += int(draw.textlength(seg, font=fnt))
+    return x
+
+
+def wrap_mixed_text(
+    draw: ImageDraw.ImageDraw,
+    text: str,
+    tamil_font: ImageFont.ImageFont,
+    latin_font: ImageFont.ImageFont,
+    max_width: int,
+) -> List[str]:
+    """Word-wrap mixed Tamil/English text using exact pixel widths so nothing clips."""
+    words = text.split()
+    if not words:
+        return [""]
+
+    lines: List[str] = []
+    current = words[0]
+
+    for word in words[1:]:
+        candidate = f"{current} {word}"
+        if measure_mixed_text(draw, candidate, tamil_font, latin_font) <= max_width:
+            current = candidate
         else:
-            clusters.append(ch)
-    return clusters
-
-
-def wrap_text(text, font, max_w):
-    """Greedy word-wrap measured in pixels. Over-long words are broken by grapheme cluster."""
-    lines, current = [], ""
-    for word in text.split():
-        trial = word if not current else current + " " + word
-        if font.getlength(trial) <= max_w:
-            current = trial
-            continue
-        if current:
             lines.append(current)
-            current = ""
-        if font.getlength(word) <= max_w:
-            current = word
-            continue
-        piece = ""
-        for cluster in _split_graphemes(word):
-            if piece and font.getlength(piece + cluster) > max_w:
-                lines.append(piece)
-                piece = cluster
+            if measure_mixed_text(draw, word, tamil_font, latin_font) > max_width:
+                chunk = ""
+                for ch in word:
+                    test_chunk = chunk + ch
+                    if measure_mixed_text(draw, test_chunk, tamil_font, latin_font) <= max_width or not chunk:
+                        chunk = test_chunk
+                    else:
+                        lines.append(chunk)
+                        chunk = ch
+                current = chunk
             else:
-                piece += cluster
-        current = piece
+                current = word
+
     if current:
         lines.append(current)
-    return lines or [""]
+    return lines
 
 
-def ellipsize(text, font, max_w):
-    if font.getlength(text) <= max_w:
-        return text
-    clusters = _split_graphemes(text)
-    while clusters and font.getlength("".join(clusters) + "...") > max_w:
-        clusters.pop()
-    return "".join(clusters) + "..."
+def fit_mixed_text(
+    draw: ImageDraw.ImageDraw,
+    text: str,
+    tamil_font_path: Optional[Path],
+    latin_font_path: Optional[Path],
+    max_width: int,
+    max_height: int,
+    start_size: int,
+    min_size: int = 15,
+    line_spacing: float = 1.32,
+) -> Tuple[ImageFont.ImageFont, ImageFont.ImageFont, List[str], int]:
+    """Pick the largest font size that fits wrapped mixed-script text inside max_width x max_height."""
+    for size in range(start_size, min_size - 1, -2):
+        t_font = load_font(tamil_font_path, size)
+        l_font = load_font(latin_font_path, size)
+        lines = wrap_mixed_text(draw, text, t_font, l_font, max_width)
+        line_h = int(size * line_spacing)
+        if len(lines) * line_h <= max_height:
+            return t_font, l_font, lines, line_h
 
-
-def fit_text(fonts, text, max_w, max_h, start, minimum, line_factor=1.4):
-    """Largest font size whose wrapped text fits inside max_w x max_h."""
-    for size in range(start, minimum - 1, -2):
-        font = fonts.get(size)
-        lines = wrap_text(text, font, max_w)
-        lh = int(size * line_factor)
-        if len(lines) * lh <= max_h:
-            return font, lines, lh
-    font = fonts.get(minimum)
-    lh = int(minimum * line_factor)
-    lines = wrap_text(text, font, max_w)
-    max_lines = max(1, max_h // lh)
+    t_font = load_font(tamil_font_path, min_size)
+    l_font = load_font(latin_font_path, min_size)
+    lines = wrap_mixed_text(draw, text, t_font, l_font, max_width)
+    line_h = int(min_size * line_spacing)
+    max_lines = max(1, max_height // max(1, line_h))
     if len(lines) > max_lines:
         lines = lines[:max_lines]
-        lines[-1] = ellipsize(lines[-1] + " ...", font, max_w)
-    return font, lines, lh
+        lines[-1] = lines[-1].rstrip() + "..."
+    return t_font, l_font, lines, line_h
 
 
-def draw_block(draw, lines, font, lh, x, box_top, box_h, fill, center_x=None):
-    """Draw wrapped lines vertically centred inside a box (left-aligned or centred)."""
-    total = len(lines) * lh
-    y = box_top + (box_h - total) / 2
-    for i, line in enumerate(lines):
-        cy = y + (i + 0.5) * lh
-        if center_x is not None:
-            draw.text((center_x, cy), line, font=font, fill=fill, anchor="mm")
-        else:
-            draw.text((x, cy), line, font=font, fill=fill, anchor="lm")
-
-
-def clean_name(name):
-    """Strip emoji / unsupported scripts so leaderboard names never show tofu boxes."""
-    out = []
-    for ch in str(name or ""):
-        cp = ord(ch)
-        cat = unicodedata.category(ch)
-        if cp >= 0x1F000 or cat in ("So", "Cs", "Cn", "Cc"):
-            continue
-        if cat == "Cf" and ch not in "\u200c\u200d":
-            continue
-        if cp < 0x250 or 0x0B80 <= cp <= 0x0BFF or 0x2000 <= cp <= 0x206F:
-            out.append(ch)
-    cleaned = " ".join("".join(out).split())
-    return cleaned or "Viewer"
-
-
-# --------------------------------------------------------------------------- #
-# Rendering
-# --------------------------------------------------------------------------- #
-class Renderer:
-    def __init__(self):
-        self.fonts = FontCache()
-        self.bg = self._make_background()
-
-    # -- static background: header, leaderboard frame, progress track -------- #
-    def _make_background(self):
-        img = Image.new("RGB", (W, H), MAROON)
-        d = ImageDraw.Draw(img)
-        d.rectangle((0, 0, W, HEADER_H), fill=NAVY)
-        d.rectangle((0, HEADER_H, W, HEADER_H + 4), fill=YELLOW)
-        d.text((30, HEADER_H // 2), BRAND, font=self.fonts.get(38), fill=YELLOW, anchor="lm")
-
-        # LIVE pill + handle on the right of the header
-        handle_font = self.fonts.get(26)
-        hw = handle_font.getlength(HANDLE)
-        d.text((W - 24, HEADER_H // 2), HANDLE, font=handle_font, fill=WHITE, anchor="rm")
-        px1 = W - 24 - hw - 24
-        px0 = px1 - 96
-        d.rounded_rectangle((px0, 20, px1, 50), 15, fill=RED)
-        d.ellipse((px0 + 12, 29, px0 + 24, 41), fill=WHITE)
-        d.text((px0 + 32, 35), "LIVE", font=self.fonts.get(20), fill=WHITE, anchor="lm")
-
-        # Leaderboard panel frame + title
-        d.rounded_rectangle(LB_BOX, 18, fill=NAVY, outline=YELLOW, width=3)
-        d.text(((LB_BOX[0] + LB_BOX[2]) // 2, 108), "TOP 10 LEADERBOARD",
-               font=self.fonts.get(26), fill=YELLOW, anchor="mm")
-
-        # Progress bar track
-        d.rounded_rectangle((BAR_X0, BAR_Y0, BAR_X1, BAR_Y1), 14, fill=NAVY_DARK, outline=NAVY_LIGHT, width=3)
-        return img
-
-    # -- per-question layer (question + options), cached per phase ----------- #
-    def question_layer(self, q, idx, total, reveal):
-        img = self.bg.copy()
-        d = ImageDraw.Draw(img)
-        fonts = self.fonts
-
-        # Subject chip + counter
-        chip_font = fonts.get(24)
-        subject = ellipsize(q["subject"], chip_font, 520)
-        cw = chip_font.getlength(subject) + 36
-        d.rounded_rectangle((LEFT_X0, CHIP_Y0, LEFT_X0 + cw, CHIP_Y1), 18, fill=YELLOW)
-        d.text((LEFT_X0 + 18, (CHIP_Y0 + CHIP_Y1) / 2), subject, font=chip_font, fill=MAROON, anchor="lm")
-        d.text((LEFT_X1, (CHIP_Y0 + CHIP_Y1) / 2), f"Q {idx} / {total}",
-               font=fonts.get(26), fill=WHITE, anchor="rm")
-
-        # Question panel
-        d.rounded_rectangle(Q_BOX, 20, fill=NAVY, outline=NAVY_LIGHT, width=3)
-        pad = 24
-        font, lines, lh = fit_text(fonts, q["question"], (Q_BOX[2] - Q_BOX[0]) - 2 * pad,
-                                   (Q_BOX[3] - Q_BOX[1]) - 20, 42, 22)
-        draw_block(d, lines, font, lh, Q_BOX[0] + pad, Q_BOX[1], Q_BOX[3] - Q_BOX[1], WHITE)
-
-        # Options
-        correct = q["answer"]
-        for i, letter in enumerate(LETTERS):
-            y0 = OPT_Y0 + i * (OPT_H + OPT_GAP)
-            y1 = y0 + OPT_H
-            is_correct = reveal and letter == correct
-            dimmed = reveal and not is_correct
-            fill = GREEN if is_correct else (NAVY_DARK if dimmed else NAVY_LIGHT)
-            outline = YELLOW if is_correct else (NAVY if dimmed else WHITE)
-            d.rounded_rectangle((LEFT_X0, y0, LEFT_X1, y1), 16, fill=fill, outline=outline,
-                                width=5 if is_correct else 2)
-            # letter badge
-            bx, by = LEFT_X0 + 14, y0 + 10
-            d.ellipse((bx, by, bx + 52, by + 52), fill=YELLOW if not dimmed else GREY)
-            d.text((bx + 26, by + 26), letter, font=fonts.get(32), fill=MAROON, anchor="mm")
-            # option text
-            tx = LEFT_X0 + 82
-            font, lines, lh = fit_text(fonts, q["options"][i], LEFT_X1 - tx - 16, OPT_H - 8, 32, 20, 1.3)
-            draw_block(d, lines, font, lh, tx, y0, OPT_H, GREY if dimmed else WHITE)
-        return img
-
-    # -- per-second composition: leaderboard + timer/bar-state --------------- #
-    def compose_base(self, layer, rows, secs_left=None, reveal_letter=None, reveal_text=None):
-        img = layer.copy()
-        d = ImageDraw.Draw(img)
-        fonts = self.fonts
-
-        x0, x1 = LB_BOX[0] + 14, LB_BOX[2] - 14
-        name_font = fonts.get(24)
-        score_font = fonts.get(24)
-        for i in range(10):
-            y0 = LB_ROW_Y0 + i * LB_ROW_H
-            y1 = y0 + LB_ROW_H - 5
-            cy = (y0 + y1) / 2
-            d.rounded_rectangle((x0, y0, x1, y1), 10, fill=NAVY_LIGHT if i % 2 == 0 else NAVY_DARK)
-            medal = [(255, 200, 0), (200, 205, 215), (205, 127, 50)]
-            badge = medal[i] if i < 3 else (90, 100, 140)
-            d.ellipse((x0 + 6, cy - 16, x0 + 38, cy + 16), fill=badge)
-            d.text((x0 + 22, cy), str(i + 1), font=fonts.get(22),
-                   fill=MAROON if i < 3 else WHITE, anchor="mm")
-            if i < len(rows):
-                name, score = rows[i]
-                sw = score_font.getlength(str(score))
-                d.text((x1 - 12, cy), str(score), font=score_font, fill=YELLOW, anchor="rm")
-                name = ellipsize(name, name_font, (x1 - 12 - sw) - (x0 + 52) - 10)
-                d.text((x0 + 50, cy), name, font=name_font, fill=WHITE, anchor="lm")
-            else:
-                d.text((x0 + 50, cy), "- - -", font=name_font, fill=GREY, anchor="lm")
-
-        hint_font, hint_lines, _ = fit_text(fonts, "A / B / C / D என கமெண்ட் செய்யுங்கள்",
-                                            LB_BOX[2] - LB_BOX[0] - 24, 24, 20, 14, 1.2)
-        d.text(((LB_BOX[0] + LB_BOX[2]) / 2, 614), hint_lines[0], font=hint_font, fill=WHITE, anchor="mm")
-
-        if reveal_letter:
-            # Answer-reveal state: full green bar with correct answer text
-            d.rounded_rectangle((BAR_X0 + 4, BAR_Y0 + 4, BAR_X1 - 4, BAR_Y1 - 4), 11, fill=GREEN)
-            label = f"சரியான விடை: {reveal_letter}) {reveal_text}"
-            font, lines, _ = fit_text(fonts, label, BAR_X1 - BAR_X0 - 40, BAR_Y1 - BAR_Y0 - 10, 28, 16, 1.2)
-            d.text(((BAR_X0 + BAR_X1) / 2, (BAR_Y0 + BAR_Y1) / 2), lines[0], font=font, fill=WHITE, anchor="mm")
-            d.rounded_rectangle(TIMER_BOX, 14, fill=YELLOW)
-            d.text(((TIMER_BOX[0] + TIMER_BOX[2]) / 2, (TIMER_BOX[1] + TIMER_BOX[3]) / 2), reveal_letter,
-                   font=fonts.get(40), fill=MAROON, anchor="mm")
-        else:
-            urgent = secs_left is not None and secs_left <= 3
-            d.rounded_rectangle(TIMER_BOX, 14, fill=RED if urgent else YELLOW)
-            d.text(((TIMER_BOX[0] + TIMER_BOX[2]) / 2, (TIMER_BOX[1] + TIMER_BOX[3]) / 2), str(secs_left),
-                   font=fonts.get(40), fill=WHITE if urgent else MAROON, anchor="mm")
-        return img
-
-    @staticmethod
-    def bar_frame(base, frac):
-        """Draw the shrinking progress bar fill onto a copy of the base image."""
-        img = base.copy()
-        inner = BAR_X1 - BAR_X0 - 8
-        w = int(inner * max(0.0, min(1.0, frac)))
-        if w > 0:
-            d = ImageDraw.Draw(img)
-            colour = YELLOW if frac > 0.25 else RED
-            box = (BAR_X0 + 4, BAR_Y0 + 4, BAR_X0 + 4 + w, BAR_Y1 - 4)
-            if w >= 24:
-                d.rounded_rectangle(box, 11, fill=colour)
-            else:
-                d.rectangle(box, fill=colour)
-        return img
-
-    # -- intro / outro slides ------------------------------------------------ #
-    def load_slide(self, path, kind):
-        if path.exists():
-            try:
-                img = Image.open(path).convert("RGB")
-                return ImageOps.fit(img, (W, H), Image.LANCZOS)
-            except Exception as exc:  # noqa: BLE001
-                log(f"WARNING: could not read {path.name} ({exc}); using generated slide")
-        else:
-            log(f"{path.name} missing - using generated {kind} slide")
-        return self._generated_slide(kind)
-
-    def _generated_slide(self, kind):
-        img = Image.new("RGB", (W, H), MAROON)
-        d = ImageDraw.Draw(img)
-        d.rectangle((0, 250, W, 470), fill=NAVY)
-        d.rectangle((0, 250, W, 256), fill=YELLOW)
-        d.rectangle((0, 464, W, 470), fill=YELLOW)
-        d.text((W / 2, 335), BRAND, font=self.fonts.get(78), fill=YELLOW, anchor="mm")
-        d.text((W / 2, 415), HANDLE, font=self.fonts.get(36), fill=WHITE, anchor="mm")
-        if kind == "intro":
-            lines = ["TNPSC தினசரி நேரலை வினாடி வினா", "200 MCQ  |  LIVE QUIZ"]
-        else:
-            lines = ["பார்த்ததற்கு நன்றி! நாளை சந்திப்போம்", "LIKE  |  SHARE  |  SUBSCRIBE"]
-        d.text((W / 2, 150), lines[0], font=self.fonts.get(46), fill=WHITE, anchor="mm")
-        d.text((W / 2, 560), lines[1], font=self.fonts.get(40), fill=YELLOW, anchor="mm")
-        return img
-
-
-# --------------------------------------------------------------------------- #
-# Audio
-# --------------------------------------------------------------------------- #
-def load_wav(path):
-    """Load a PCM WAV as int16 stereo @ 48 kHz, shape (N, 2). Returns None on any problem."""
+# ---------------------------------------------------------------------------
+# Audio Helpers (PCM 16-bit mono @ 44100 Hz)
+# ---------------------------------------------------------------------------
+def load_wav_pcm(path: Path, target_rate: int = SAMPLE_RATE) -> Optional[np.ndarray]:
+    """Load a WAV file and convert it to mono int16 numpy array at target_rate."""
     if not path.exists():
-        log(f"{path.name} missing - using silent audio")
+        logger.warning("Audio file not found (%s). Using silent fallback.", path)
         return None
+
     try:
-        with wave.open(str(path), "rb") as w:
-            ch, sw, sr, n = w.getnchannels(), w.getsampwidth(), w.getframerate(), w.getnframes()
-            raw = w.readframes(n)
-        if sw == 1:
-            data = (np.frombuffer(raw, dtype=np.uint8).astype(np.int16) - 128) << 8
-        elif sw == 2:
-            data = np.frombuffer(raw, dtype="<i2").astype(np.int16)
-        elif sw == 3:
-            b = np.frombuffer(raw, dtype=np.uint8).reshape(-1, 3).astype(np.int32)
-            v = b[:, 0] | (b[:, 1] << 8) | (b[:, 2] << 16)
-            v = np.where(v & 0x800000, v - 0x1000000, v)
-            data = (v >> 8).astype(np.int16)
-        elif sw == 4:
-            data = (np.frombuffer(raw, dtype="<i4") >> 16).astype(np.int16)
+        with wave.open(str(path), "rb") as wf:
+            channels = wf.getnchannels()
+            sampwidth = wf.getsampwidth()
+            framerate = wf.getframerate()
+            n_frames = wf.getnframes()
+            raw = wf.readframes(n_frames)
+
+        if sampwidth == 1:
+            audio = (np.frombuffer(raw, dtype=np.uint8).astype(np.float32) - 128.0) / 128.0
+        elif sampwidth == 2:
+            audio = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+        elif sampwidth == 4:
+            audio = np.frombuffer(raw, dtype=np.int32).astype(np.float32) / 2147483648.0
         else:
-            raise ValueError(f"unsupported sample width {sw}")
-        data = data[: (len(data) // ch) * ch].reshape(-1, ch).astype(np.float32)
-        data = np.repeat(data, 2, axis=1) if ch == 1 else data[:, :2]
-        if sr != AUDIO_RATE and len(data) > 1:
-            new_len = int(len(data) * AUDIO_RATE / sr)
-            x_old = np.linspace(0.0, 1.0, len(data))
-            x_new = np.linspace(0.0, 1.0, new_len)
-            data = np.stack([np.interp(x_new, x_old, data[:, c]) for c in range(2)], axis=1)
-        if len(data) == 0:
-            raise ValueError("empty file")
-        return np.clip(data, -32768, 32767).astype(np.int16)
-    except Exception as exc:  # noqa: BLE001
-        log(f"WARNING: could not read {path.name} ({exc}) - using silent audio")
+            logger.warning("Unsupported sample width %d in %s. Using silence.", sampwidth, path)
+            return None
+
+        if channels > 1:
+            audio = audio.reshape(-1, channels).mean(axis=1)
+
+        if len(audio) == 0:
+            return None
+
+        if framerate != target_rate:
+            new_len = max(1, int(round(len(audio) * target_rate / framerate)))
+            old_idx = np.linspace(0.0, 1.0, len(audio))
+            new_idx = np.linspace(0.0, 1.0, new_len)
+            audio = np.interp(new_idx, old_idx, audio)
+
+        return np.clip(audio * 32767.0, -32768, 32767).astype(np.int16)
+    except Exception as exc:
+        logger.warning("Could not read WAV %s (%s). Using silent fallback.", path, exc)
         return None
 
 
-def segment_audio(clip, seconds, loop):
-    """Return interleaved int16 samples exactly `seconds` long (looped/trimmed/padded/silent)."""
-    total = seconds * AUDIO_RATE
-    out = np.zeros((total, 2), dtype=np.int16)
-    if clip is not None:
-        if loop:
-            reps = int(math.ceil(total / len(clip)))
-            out[:] = np.tile(clip, (reps, 1))[:total]
-        else:
-            n = min(total, len(clip))
-            out[:n] = clip[:n]
-    return out.reshape(-1)
+def make_segment_pcm(
+    source: Optional[np.ndarray],
+    duration_sec: int,
+    loop: bool = False,
+    sample_rate: int = SAMPLE_RATE,
+) -> np.ndarray:
+    """Return an int16 mono array of exact length duration_sec * sample_rate."""
+    target_len = int(duration_sec * sample_rate)
+    if source is None or len(source) == 0:
+        return np.zeros(target_len, dtype=np.int16)
+
+    if len(source) >= target_len:
+        return source[:target_len].copy()
+
+    if loop:
+        repeats = (target_len + len(source) - 1) // len(source)
+        return np.tile(source, repeats)[:target_len].copy()
+
+    out = np.zeros(target_len, dtype=np.int16)
+    out[: len(source)] = source
+    return out
 
 
-def audio_chunk(samples, frame_idx):
-    start = frame_idx * SAMPLES_PER_FRAME * 2
-    return samples[start:start + SAMPLES_PER_FRAME * 2].tobytes()
+def build_session_audio_wav(out_path: Path, num_questions: int) -> None:
+    """Generate a sample-accurate WAV track matching the exact video timeline."""
+    tick_raw = load_wav_pcm(SOUND_TICK_PATH)
+    chime_raw = load_wav_pcm(SOUND_CHIME_PATH)
+
+    intro_seg = np.zeros(INTRO_SECONDS * SAMPLE_RATE, dtype=np.int16)
+    tick_seg = make_segment_pcm(tick_raw, COUNTDOWN_SECONDS, loop=True)
+    chime_seg = make_segment_pcm(chime_raw, REVEAL_SECONDS, loop=False)
+    outro_seg = np.zeros(OUTRO_SECONDS * SAMPLE_RATE, dtype=np.int16)
+
+    with wave.open(str(out_path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(SAMPLE_RATE)
+        wf.writeframes(intro_seg.tobytes())
+        tick_bytes = tick_seg.tobytes()
+        chime_bytes = chime_seg.tobytes()
+        for _ in range(num_questions):
+            wf.writeframes(tick_bytes)
+            wf.writeframes(chime_bytes)
+        wf.writeframes(outro_seg.tobytes())
+
+    total_sec = INTRO_SECONDS + num_questions * (COUNTDOWN_SECONDS + REVEAL_SECONDS) + OUTRO_SECONDS
+    logger.info("Built session audio track: %s (%ds total)", out_path.name, total_sec)
 
 
-# --------------------------------------------------------------------------- #
-# FFmpeg encoder (raw video on stdin, raw audio on an extra pipe)
-# --------------------------------------------------------------------------- #
-class Encoder:
-    def __init__(self, test_mode, stream_key=None):
-        self.realtime = not test_mode
-        self.frames = 0
-        self.t0 = None
-        r, w = os.pipe()
-        try:  # bigger pipe buffer (Linux only) to smooth bursts
-            import fcntl
-            fcntl.fcntl(w, 1031, 1 << 20)  # F_SETPIPE_SZ
-        except Exception:  # noqa: BLE001
-            pass
+# ---------------------------------------------------------------------------
+# Thread-Safe Leaderboard & Live Chat Listener
+# ---------------------------------------------------------------------------
+@dataclass
+class ScoreEntry:
+    name: str
+    score: int = 0
+    correct: int = 0
+    last_time: float = field(default_factory=time.monotonic)
 
-        cmd = [
-            "ffmpeg", "-hide_banner", "-loglevel", "warning", "-y",
-            # Tiny probe sizes: both inputs are raw with fully-known parameters, and long probing
-            # would deadlock (FFmpeg waits on audio while we are blocked writing video).
-            "-probesize", "32", "-analyzeduration", "0", "-thread_queue_size", "512",
-            "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{W}x{H}", "-framerate", str(FPS), "-i", "pipe:0",
-            "-probesize", "32", "-analyzeduration", "0", "-thread_queue_size", "512",
-            "-f", "s16le", "-ar", str(AUDIO_RATE), "-ac", "2", "-i", f"pipe:{r}",
-            "-map", "0:v:0", "-map", "1:a:0",
-            "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p", "-threads", "2",
-            "-r", str(FPS), "-g", str(FPS * 2), "-keyint_min", str(FPS * 2), "-sc_threshold", "0",
-            "-b:v", "2500k", "-maxrate", "2500k", "-bufsize", "5000k",
-            "-c:a", "aac", "-b:a", "128k", "-ar", str(AUDIO_RATE), "-ac", "2",
+
+class LeaderboardManager:
+    """Thread-safe tracker for student answers and Top 10 leaderboard."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._scores: Dict[str, ScoreEntry] = {}
+        self._current_q_id: Optional[str] = None
+        self._current_answer: Optional[str] = None
+        self._accepting_answers = False
+        self._submitted_users: Dict[str, Tuple[str, str, float]] = {}
+
+    def load_dummy_data(self) -> None:
+        """Populate realistic Tamil student names/scores for --test visual verification."""
+        dummy_students = [
+            ("u1", "கார்த்திக் ராஜா", 18),
+            ("u2", "பிரியதர்ஷினி", 17),
+            ("u3", "அருண்குமார்", 16),
+            ("u4", "காவியா ஸ்ரீ", 15),
+            ("u5", "விக்னேஷ்", 14),
+            ("u6", "திவ்யபாரதி", 13),
+            ("u7", "சதீஷ்குமார்", 12),
+            ("u8", "மீனாட்சி", 11),
+            ("u9", "பிரவீன் குமார்", 10),
+            ("u10", "அபிநயா", 9),
         ]
-        if test_mode:
-            cmd += ["-f", "mp4", "-movflags", "+faststart", str(TEST_OUTPUT)]
-            log(f"Output: {TEST_OUTPUT.name} (test mode, not real-time)")
-        else:
-            cmd += ["-f", "flv", "-flvflags", "no_duration_filesize", f"{RTMP_BASE}/{stream_key}"]
-            log("Output: YouTube RTMP (real-time)")
+        with self._lock:
+            self._scores.clear()
+            now = time.monotonic()
+            for idx, (uid, name, pts) in enumerate(dummy_students):
+                self._scores[uid] = ScoreEntry(name=name, score=pts, correct=pts, last_time=now + idx)
 
-        self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, pass_fds=(r,))
-        os.close(r)
-        self.audio = os.fdopen(w, "wb", buffering=0)
+    def start_question(self, q_id: str, correct_answer: str) -> None:
+        with self._lock:
+            self._current_q_id = q_id
+            self._current_answer = correct_answer.strip().upper()
+            self._submitted_users.clear()
+            self._accepting_answers = True
 
-    def write(self, video_bytes, audio_bytes):
-        if self.realtime:
-            if self.t0 is None:
-                self.t0 = time.monotonic()
-            delay = self.t0 + self.frames / FPS - time.monotonic()
-            if delay > 0:
-                time.sleep(delay)
-        self.audio.write(audio_bytes)
-        self.proc.stdin.write(video_bytes)
-        self.frames += 1
+    def record_comment(self, user_id: str, display_name: str, message: str) -> bool:
+        """Parse a live chat message for A/B/C/D; ignore duplicate answers per question."""
+        match = ANSWER_REGEX.match(message or "")
+        if not match:
+            return False
+        choice = match.group(1).upper()
+        clean_name = (display_name or "Student").strip() or "Student"
+        if len(clean_name) > 20:
+            clean_name = clean_name[:19] + "…"
 
-    def close(self):
-        for stream in (self.proc.stdin, self.audio):
-            try:
-                stream.close()
-            except Exception:  # noqa: BLE001
-                pass
-        try:
-            self.proc.wait(timeout=90)
-        except subprocess.TimeoutExpired:
-            self.proc.kill()
-        return self.proc.returncode
+        with self._lock:
+            if not self._accepting_answers or self._current_q_id is None:
+                return False
+            if user_id in self._submitted_users:
+                return False
+            self._submitted_users[user_id] = (clean_name, choice, time.monotonic())
+            return True
 
+    def close_and_score_question(self) -> int:
+        """Close the countdown window, award points for correct answers, return correct count."""
+        correct_count = 0
+        with self._lock:
+            self._accepting_answers = False
+            correct_ans = self._current_answer
+            for uid, (name, choice, ts) in self._submitted_users.items():
+                if uid not in self._scores:
+                    self._scores[uid] = ScoreEntry(name=name, score=0, correct=0, last_time=ts)
+                else:
+                    self._scores[uid].name = name
+                if choice == correct_ans:
+                    self._scores[uid].score += POINTS_PER_CORRECT
+                    self._scores[uid].correct += 1
+                    self._scores[uid].last_time = ts
+                    correct_count += 1
+            self._submitted_users.clear()
+        return correct_count
 
-# --------------------------------------------------------------------------- #
-# Live-chat scoring
-# --------------------------------------------------------------------------- #
-Window = namedtuple("Window", "qid answer start end")
-
-
-class Scorer:
-    """Thread-safe answer window tracking + Top 10 leaderboard."""
-
-    def __init__(self):
-        self.lock = threading.Lock()
-        self.scores = {}      # user_id -> {"name": str, "score": int}
-        self.answered = set()  # (qid, user_id)
-        self.windows = []
-
-    def open_window(self, qid, answer, start_epoch):
-        with self.lock:
-            self.windows.append(Window(qid, answer, start_epoch,
-                                       start_epoch + COUNTDOWN_SECONDS + CHAT_GRACE_SECONDS))
-            self.windows = self.windows[-3:]
-
-    def handle(self, user_id, name, text, ts):
-        m = ANSWER_RE.match(text or "")
-        if not m:
-            return
-        choice = m.group(1).upper()
-        if ts is None:
-            ts = time.time()
-        elif ts > 1e11:  # milliseconds
-            ts /= 1000.0
-        with self.lock:
-            win = next((w for w in reversed(self.windows) if w.start <= ts <= w.end), None)
-            if win is None:
-                return
-            key = (win.qid, user_id)
-            if key in self.answered:
-                return  # duplicate answer from the same user
-            self.answered.add(key)
-            if choice != win.answer:
-                return
-            remaining = max(0.0, win.start + COUNTDOWN_SECONDS - ts)
-            points = BASE_POINTS + int(MAX_SPEED_BONUS * min(1.0, remaining / COUNTDOWN_SECONDS))
-            entry = self.scores.setdefault(user_id, {"name": clean_name(name), "score": 0})
-            entry["name"] = clean_name(name)
-            entry["score"] += points
-
-    def preload(self, rows):
-        with self.lock:
-            for i, (name, score) in enumerate(rows):
-                self.scores[f"dummy{i}"] = {"name": name, "score": score}
-
-    def top10(self):
-        with self.lock:
-            rows = [(v["name"], v["score"]) for v in self.scores.values()]
-        rows.sort(key=lambda r: (-r[1], r[0].lower()))
-        return rows[:10]
+    def get_top_10(self) -> List[Tuple[str, int]]:
+        with self._lock:
+            ranked = sorted(
+                self._scores.values(),
+                key=lambda e: (-e.score, e.last_time),
+            )
+            return [(e.name, e.score) for e in ranked[:10]]
 
 
-class ChatListener(threading.Thread):
-    """Background pytchat reader that reconnects forever instead of crashing."""
+class YouTubeChatListener(threading.Thread):
+    """Background daemon thread polling YouTube Live Chat via pytchat with reconnection."""
 
-    def __init__(self, video_id, scorer, stop_event):
-        super().__init__(name="chat-listener", daemon=True)
+    def __init__(self, video_id: str, leaderboard: LeaderboardManager, stop_event: threading.Event) -> None:
+        super().__init__(daemon=True)
         self.video_id = video_id
-        self.scorer = scorer
+        self.leaderboard = leaderboard
         self.stop_event = stop_event
 
-    def run(self):
+    def run(self) -> None:
         try:
             import pytchat
-        except Exception as exc:  # noqa: BLE001
-            log(f"pytchat unavailable ({exc}) - live chat disabled")
+        except ImportError:
+            logger.error("pytchat is not installed; live chat leaderboard disabled.")
             return
-        backoff = 5
+
+        backoff = 3
         while not self.stop_event.is_set():
             chat = None
             try:
-                chat = pytchat.create(video_id=self.video_id, interruptable=False)
-                log("Chat connected")
-                backoff = 5
+                logger.info("Connecting pytchat to YouTube video ID: %s", self.video_id)
+                chat = pytchat.create(video_id=self.video_id)
+                backoff = 3
                 while chat.is_alive() and not self.stop_event.is_set():
                     for item in chat.get().sync_items():
-                        try:
-                            author = item.author
-                            self.scorer.handle(getattr(author, "channelId", None) or getattr(author, "name", "?"),
-                                               getattr(author, "name", "Viewer"),
-                                               item.message,
-                                               getattr(item, "timestamp", None))
-                        except Exception as exc:  # noqa: BLE001
-                            log(f"chat item skipped: {exc}")
-                    self.stop_event.wait(1.0)
+                        author_id = getattr(item.author, "channelId", None) or getattr(item.author, "name", "unknown")
+                        author_name = getattr(item.author, "name", "Student")
+                        message = getattr(item, "message", "")
+                        self.leaderboard.record_comment(author_id, author_name, message)
+                    self.stop_event.wait(0.35)
                 if not self.stop_event.is_set():
-                    log("Chat stream not alive - reconnecting")
-            except Exception as exc:  # noqa: BLE001
-                log(f"Chat error: {exc!r} - retrying in {backoff}s")
+                    logger.warning("pytchat stream ended; reconnecting in %ds...", backoff)
+            except Exception as exc:
+                logger.warning("pytchat error (%s); retrying in %ds...", exc, backoff)
             finally:
                 if chat is not None:
                     try:
                         chat.terminate()
-                    except Exception:  # noqa: BLE001
+                    except Exception:
                         pass
-            self.stop_event.wait(backoff)
-            backoff = min(backoff * 2, 60)
+            if not self.stop_event.is_set():
+                self.stop_event.wait(backoff)
+                backoff = min(backoff * 2, 30)
 
 
-DUMMY_LEADERBOARD = [
-    ("அருண்குமார்", 480), ("கவிதா", 455), ("ராஜேஷ் கண்ணன்", 430), ("ஸ்ரீதேவி", 395),
-    ("முருகன்", 360), ("பிரியதர்ஷினி", 340), ("சுரேஷ் பாபு", 315), ("லக்ஷ்மி நாராயணன்", 290),
-    ("வெற்றிவேல்", 250), ("தமிழ்ச்செல்வி", 210),
-]
+# ---------------------------------------------------------------------------
+# Vertical 9:16 Slide & Frame Renderer (720x1280, Pillow)
+# ---------------------------------------------------------------------------
+class FrameRenderer:
+    """Renders mobile-first 9:16 THAMIZHAN RAJ ACADEMY frames."""
+
+    def __init__(self) -> None:
+        self.tamil_font_path = resolve_tamil_font_path()
+        self.latin_font_path = resolve_latin_font_path()
+        logger.info(
+            "Fonts | Tamil: %s | Latin: %s | RAQM: %s",
+            self.tamil_font_path or "default",
+            self.latin_font_path or "default",
+            HAS_RAQM,
+        )
+
+        self.font_brand = load_font(self.latin_font_path, 28)
+        self.font_handle = load_font(self.latin_font_path, 16)
+        self.font_badge = load_font(self.latin_font_path, 19)
+        self.font_timer = load_font(self.latin_font_path, 30)
+        self.font_lb_title = load_font(self.latin_font_path, 20)
+        self.font_lb_rank = load_font(self.latin_font_path, 16)
+        self.font_lb_score = load_font(self.latin_font_path, 18)
+        self.font_opt_key = load_font(self.latin_font_path, 24)
+
+    def load_or_generate_slide(self, path: Path, is_intro: bool) -> Image.Image:
+        """Load 9:16 intro/outro PNG slide if present, else generate dark maroon slide."""
+        if path.exists():
+            try:
+                img = Image.open(path).convert("RGB")
+                if img.size != (WIDTH, HEIGHT):
+                    img = img.resize((WIDTH, HEIGHT), Image.Resampling.LANCZOS)
+                logger.info("Loaded slide image: %s", path.name)
+                return img
+            except Exception as exc:
+                logger.warning("Failed to load slide %s (%s). Generating fallback slide.", path, exc)
+
+        logger.info("Generating fallback 9:16 %s slide.", "intro" if is_intro else "outro")
+        img = Image.new("RGB", (WIDTH, HEIGHT), COLOR_BG)
+        draw = ImageDraw.Draw(img)
+
+        draw.rectangle([0, 0, WIDTH, 16], fill=COLOR_YELLOW)
+        draw.rectangle([0, HEIGHT - 16, WIDTH, HEIGHT], fill=COLOR_YELLOW)
+        draw.rounded_rectangle([42, 160, WIDTH - 42, HEIGHT - 160], radius=28, fill=COLOR_NAVY, outline=COLOR_YELLOW, width=4)
+
+        brand_f = load_font(self.latin_font_path, 40)
+        sub_f = load_font(self.latin_font_path, 36)
+        meta_f = load_font(self.latin_font_path, 24)
+        small_f = load_font(self.latin_font_path, 21)
+
+        self._draw_centered_text(draw, "THAMIZHAN RAJ", 310, brand_f, COLOR_YELLOW)
+        self._draw_centered_text(draw, "ACADEMY", 362, brand_f, COLOR_YELLOW)
+        self._draw_centered_text(draw, BRAND_HANDLE, 424, meta_f, COLOR_MUTED)
+        draw.line([WIDTH // 2 - 160, 482, WIDTH // 2 + 160, 482], fill=COLOR_YELLOW, width=3)
+
+        if is_intro:
+            self._draw_centered_text(draw, "TNPSC LIVE", 535, sub_f, COLOR_WHITE)
+            self._draw_centered_text(draw, "MODEL TEST", 585, sub_f, COLOR_WHITE)
+            self._draw_centered_text(draw, "Comment A / B / C / D in Live Chat!", 685, meta_f, COLOR_YELLOW)
+            self._draw_centered_text(draw, "12s Timer  |  5s Answer Reveal", 755, small_f, COLOR_MUTED)
+            self._draw_centered_text(draw, "Real-Time Top 10 Leaderboard", 792, small_f, COLOR_MUTED)
+        else:
+            self._draw_centered_text(draw, "LIVE TEST", 535, sub_f, COLOR_WHITE)
+            self._draw_centered_text(draw, "COMPLETED!", 585, sub_f, COLOR_WHITE)
+            self._draw_centered_text(draw, "Thank you for participating!", 690, meta_f, COLOR_YELLOW)
+            self._draw_centered_text(draw, "Subscribe & Turn on Bell", 760, small_f, COLOR_MUTED)
+            self._draw_centered_text(draw, BRAND_HANDLE, 796, small_f, COLOR_MUTED)
+
+        return img
+
+    @staticmethod
+    def _draw_centered_text(
+        draw: ImageDraw.ImageDraw,
+        text: str,
+        y: int,
+        font: ImageFont.ImageFont,
+        fill: Tuple[int, int, int],
+    ) -> None:
+        tw = int(draw.textlength(text, font=font))
+        draw.text(((WIDTH - tw) // 2, y), text, font=font, fill=fill)
+
+    @staticmethod
+    def _draw_checkmark(draw: ImageDraw.ImageDraw, cx: int, cy: int, size: int, color: Tuple[int, int, int]) -> None:
+        """Draw a crisp vector checkmark without relying on font glyph support."""
+        pts = [
+            (cx - int(size * 0.45), cy + int(size * 0.02)),
+            (cx - int(size * 0.12), cy + int(size * 0.36)),
+            (cx + int(size * 0.50), cy - int(size * 0.36)),
+        ]
+        draw.line(pts, fill=color, width=4, joint="curve")
+
+    def render_question_base(
+        self,
+        q_index: int,
+        total_questions: int,
+        question_data: dict,
+        leaderboard: List[Tuple[str, int]],
+        revealed: bool = False,
+    ) -> Image.Image:
+        """Render vertical 9:16 question + stacked A/B/C/D options + 2x5 Top 10 leaderboard."""
+        img = Image.new("RGB", (WIDTH, HEIGHT), COLOR_BG)
+        draw = ImageDraw.Draw(img)
+
+        # ---- Top Header Brand Band ----
+        draw.rectangle([0, 0, WIDTH, 118], fill=COLOR_BG_DARK)
+        draw.rectangle([0, 115, WIDTH, 119], fill=COLOR_YELLOW)
+        self._draw_centered_text(draw, BRAND_NAME, 12, self.font_brand, COLOR_YELLOW)
+        self._draw_centered_text(draw, f"{BRAND_HANDLE}  |  TNPSC LIVE TEST", 44, self.font_handle, COLOR_MUTED)
+
+        # Row 2 inside header: Q counter | Subject | Timer slot (timer drawn per frame)
+        draw.rounded_rectangle([20, 68, 178, 106], radius=9, fill=COLOR_NAVY, outline=COLOR_YELLOW, width=2)
+        q_label = f"Q {q_index}/{total_questions}"
+        qw = int(draw.textlength(q_label, font=self.font_badge))
+        draw.text((20 + (158 - qw) // 2, 75), q_label, font=self.font_badge, fill=COLOR_YELLOW)
+
+        subject = str(question_data.get("subject", "TNPSC GK")).strip()
+        draw.rounded_rectangle([190, 68, 560, 106], radius=9, fill=COLOR_NAVY, outline=COLOR_NAVY_BORDER, width=2)
+        st_f, sl_f, s_lines, _ = fit_mixed_text(
+            draw, subject, self.tamil_font_path, self.latin_font_path, 350, 28, 19, 14
+        )
+        subj_text = s_lines[0] if s_lines else subject
+        sw = measure_mixed_text(draw, subj_text, st_f, sl_f)
+        draw_mixed_text(draw, (190 + (370 - sw) // 2, 74), subj_text, st_f, sl_f, COLOR_WHITE)
+
+        # ---- Question Card ----
+        pad = 20
+        content_w = WIDTH - pad * 2
+        q_top, q_bot = 136, 372
+        draw.rounded_rectangle([pad, q_top, WIDTH - pad, q_bot], radius=16, fill=COLOR_NAVY, outline=COLOR_NAVY_BORDER, width=2)
+
+        q_text = str(question_data.get("question", "")).strip()
+        qt_f, ql_f, q_lines, q_line_h = fit_mixed_text(
+            draw,
+            q_text,
+            self.tamil_font_path,
+            self.latin_font_path,
+            max_width=content_w - 44,
+            max_height=(q_bot - q_top) - 34,
+            start_size=28,
+            min_size=18,
+            line_spacing=1.35,
+        )
+        total_qh = len(q_lines) * q_line_h
+        qy = q_top + ((q_bot - q_top) - total_qh) // 2
+        for line in q_lines:
+            draw_mixed_text(draw, (pad + 22, qy), line, qt_f, ql_f, COLOR_WHITE)
+            qy += q_line_h
+
+        # ---- 4 Stacked Option Cards (Mobile-Friendly) ----
+        options = question_data.get("options", {})
+        correct_key = str(question_data.get("answer", "")).strip().upper()
+        opt_keys = ["A", "B", "C", "D"]
+        opt_h = 84
+        opt_gap = 12
+        opt_y = 390
+
+        for key in opt_keys:
+            opt_text = str(options.get(key, "")).strip()
+            is_correct = revealed and key == correct_key
+            if is_correct:
+                fill = COLOR_GREEN_DARK
+                outline = COLOR_YELLOW
+                border_w = 4
+                badge_bg = COLOR_YELLOW
+                badge_fg = COLOR_BG_DARK
+                text_color = COLOR_WHITE
+            else:
+                fill = COLOR_NAVY_CARD
+                outline = COLOR_NAVY_BORDER
+                border_w = 2
+                badge_bg = COLOR_YELLOW if not revealed else (55, 72, 98)
+                badge_fg = COLOR_BG_DARK if not revealed else COLOR_MUTED
+                text_color = COLOR_WHITE if not revealed else COLOR_MUTED
+
+            draw.rounded_rectangle([pad, opt_y, WIDTH - pad, opt_y + opt_h], radius=14, fill=fill, outline=outline, width=border_w)
+
+            # Key badge
+            draw.rounded_rectangle([pad + 14, opt_y + 15, pad + 68, opt_y + 69], radius=11, fill=badge_bg)
+            kw = int(draw.textlength(key, font=self.font_opt_key))
+            draw.text((pad + 14 + (54 - kw) // 2, opt_y + 27), key, font=self.font_opt_key, fill=badge_fg)
+
+            # Option text
+            ot_f, ol_f, o_lines, o_line_h = fit_mixed_text(
+                draw,
+                opt_text,
+                self.tamil_font_path,
+                self.latin_font_path,
+                max_width=content_w - 98,
+                max_height=opt_h - 18,
+                start_size=24,
+                min_size=16,
+                line_spacing=1.28,
+            )
+            total_oh = len(o_lines) * o_line_h
+            oty = opt_y + (opt_h - total_oh) // 2
+            for line in o_lines:
+                draw_mixed_text(draw, (pad + 84, oty), line, ot_f, ol_f, text_color)
+                oty += o_line_h
+
+            opt_y += opt_h + opt_gap
+
+        # ---- Answer / Live Chat Hint Bar ----
+        info_y = 776
+        info_h = 52
+        if revealed:
+            source = str(question_data.get("source", "")).strip()
+            answer_banner = f"Answer: ({correct_key})  |  {source}" if source else f"Answer: ({correct_key})"
+            draw.rounded_rectangle([pad, info_y, WIDTH - pad, info_y + info_h], radius=10, fill=COLOR_GREEN, outline=COLOR_YELLOW, width=2)
+            self._draw_checkmark(draw, pad + 24, info_y + info_h // 2, 18, COLOR_YELLOW)
+            sf_t, sf_l, slines, _ = fit_mixed_text(
+                draw, answer_banner, self.tamil_font_path, self.latin_font_path, content_w - 58, info_h - 12, 18, 13
+            )
+            draw_mixed_text(draw, (pad + 44, info_y + 15), slines[0], sf_t, sf_l, COLOR_WHITE)
+        else:
+            draw.rounded_rectangle([pad, info_y, WIDTH - pad, info_y + info_h], radius=10, fill=COLOR_BG_DARK, outline=COLOR_YELLOW_DIM, width=1)
+            hint = "Live Chat-ல் A / B / C / D என Comment செய்யவும்!"
+            hf_t, hf_l, hlines, _ = fit_mixed_text(
+                draw, hint, self.tamil_font_path, self.latin_font_path, content_w - 28, info_h - 12, 19, 14
+            )
+            hw = measure_mixed_text(draw, hlines[0], hf_t, hf_l)
+            draw_mixed_text(draw, (pad + (content_w - hw) // 2, info_y + 14), hlines[0], hf_t, hf_l, COLOR_YELLOW)
+
+        # ---- Compact 2x5 Top 10 Student Leaderboard ----
+        lb_x, lb_y, lb_w, lb_h = pad, 848, content_w, 344
+        draw.rounded_rectangle([lb_x, lb_y, lb_x + lb_w, lb_y + lb_h], radius=16, fill=COLOR_NAVY, outline=COLOR_YELLOW, width=2)
+
+        draw.rounded_rectangle([lb_x, lb_y, lb_x + lb_w, lb_y + 46], radius=14, fill=COLOR_YELLOW)
+        draw.rectangle([lb_x, lb_y + 28, lb_x + lb_w, lb_y + 46], fill=COLOR_YELLOW)
+        lb_title = "TOP 10 LEADERBOARD"
+        tw = int(draw.textlength(lb_title, font=self.font_lb_title))
+        draw.text((lb_x + (lb_w - tw) // 2, lb_y + 11), lb_title, font=self.font_lb_title, fill=COLOR_BG_DARK)
+
+        col_gap = 10
+        col_w = (lb_w - 24 - col_gap) // 2
+        row_h = 54
+        row_start_y = lb_y + 56
+
+        for idx in range(10):
+            rank = idx + 1
+            col = 0 if idx < 5 else 1
+            row = idx if idx < 5 else idx - 5
+            rx = lb_x + 12 + col * (col_w + col_gap)
+            ry = row_start_y + row * row_h
+
+            row_bg = (22, 48, 88) if row % 2 == 0 else (16, 37, 70)
+            if rank == 1:
+                row_bg = (74, 52, 16)
+            draw.rounded_rectangle([rx, ry, rx + col_w, ry + row_h - 6], radius=8, fill=row_bg)
+
+            if rank <= len(leaderboard):
+                name, score = leaderboard[rank - 1]
+                rank_color = COLOR_YELLOW if rank <= 3 else COLOR_MUTED
+                draw.text((rx + 10, ry + 14), f"{rank:>2}.", font=self.font_lb_rank, fill=rank_color)
+
+                nt_f, nl_f, n_lines, _ = fit_mixed_text(
+                    draw, name, self.tamil_font_path, self.latin_font_path, col_w - 92, 28, 17, 13
+                )
+                draw_mixed_text(draw, (rx + 42, ry + 13), n_lines[0], nt_f, nl_f, COLOR_WHITE)
+
+                sc_text = f"{score}"
+                sw = int(draw.textlength(sc_text, font=self.font_lb_score))
+                draw.text((rx + col_w - 14 - sw, ry + 13), sc_text, font=self.font_lb_score, fill=COLOR_YELLOW)
+            else:
+                draw.text((rx + 10, ry + 14), f"{rank:>2}.", font=self.font_lb_rank, fill=(100, 120, 150))
+                draw.text((rx + 42, ry + 14), "-", font=self.font_lb_rank, fill=(100, 120, 150))
+                draw.text((rx + col_w - 26, ry + 13), "0", font=self.font_lb_score, fill=(100, 120, 150))
+
+        # ---- Footer Progress Bar Track ----
+        draw.rectangle([0, 1210, WIDTH, HEIGHT], fill=COLOR_BG_DARK)
+        draw.rounded_rectangle([20, 1228, WIDTH - 20, 1258], radius=15, fill=COLOR_BAR_BG, outline=COLOR_NAVY_BORDER, width=1)
+        return img
+
+    def overlay_countdown(
+        self,
+        base_img: Image.Image,
+        remaining_ratio: float,
+        remaining_secs: int,
+        revealed: bool = False,
+    ) -> Image.Image:
+        """Fast overlay updating only the shrinking bottom progress bar and timer pill."""
+        frame = base_img.copy()
+        draw = ImageDraw.Draw(frame)
+
+        # Header-right timer badge
+        if revealed:
+            pill_fill = COLOR_GREEN
+            pill_text = "ANS"
+            text_color = COLOR_WHITE
+        else:
+            pill_fill = COLOR_RED if remaining_secs <= 3 else COLOR_YELLOW
+            pill_text = f"{max(0, remaining_secs):02d}s"
+            text_color = COLOR_WHITE if remaining_secs <= 3 else COLOR_BG_DARK
+
+        draw.rounded_rectangle([572, 65, 700, 108], radius=10, fill=pill_fill)
+        pw = int(draw.textlength(pill_text, font=self.font_timer))
+        draw.text((572 + (128 - pw) // 2, 70), pill_text, font=self.font_timer, fill=text_color)
+
+        # Bottom shrinking progress bar
+        track_x1, track_y1, track_x2, track_y2 = 22, 1230, WIDTH - 22, 1256
+        max_bar_w = track_x2 - track_x1
+        draw.rounded_rectangle([track_x1, track_y1, track_x2, track_y2], radius=13, fill=COLOR_BAR_BG)
+
+        ratio = max(0.0, min(1.0, remaining_ratio))
+        bar_w = int(max_bar_w * ratio)
+        if revealed:
+            bar_color = COLOR_GREEN
+            bar_w = max_bar_w
+        elif remaining_secs <= 3:
+            bar_color = COLOR_RED
+        else:
+            bar_color = COLOR_YELLOW
+
+        if bar_w > 6:
+            draw.rounded_rectangle([track_x1, track_y1, track_x1 + bar_w, track_y2], radius=13, fill=bar_color)
+
+        return frame
 
 
-# --------------------------------------------------------------------------- #
-# Questions
-# --------------------------------------------------------------------------- #
-def load_json_list(path, default):
-    try:
-        with open(path, "r", encoding="utf-8") as fh:
-            data = json.load(fh)
-        return data if isinstance(data, list) else default
-    except FileNotFoundError:
-        return default
+# ---------------------------------------------------------------------------
+# Data Loading & Persistence
+# ---------------------------------------------------------------------------
+def load_json_list(path: Path) -> list:
+    if not path.exists():
+        return []
+    with open(path, "r", encoding="utf-8") as f:
+        data = json.load(f)
+    return data if isinstance(data, list) else []
 
 
-def validate_questions(raw):
-    good, seen = [], set()
-    for q in raw:
-        try:
-            ok = (isinstance(q["options"], list) and len(q["options"]) == 4
-                  and str(q["answer"]).strip().upper() in LETTERS
-                  and str(q["question"]).strip() and q["id"] not in seen)
-        except (KeyError, TypeError):
-            ok = False
-        if not ok:
-            log(f"Skipping invalid/duplicate question: {str(q)[:80]}")
-            continue
-        seen.add(q["id"])
-        good.append({
-            "id": q["id"],
-            "subject": str(q.get("subject", "")).strip(),
-            "question": str(q["question"]).strip(),
-            "options": [str(o).strip() for o in q["options"]],
-            "answer": str(q["answer"]).strip().upper(),
-            "source": q.get("source", ""),
-        })
-    return good
+def select_questions(test_mode: bool, limit: int) -> Tuple[List[dict], List[str]]:
+    """Select 3 questions in --test mode or up to `limit` fresh random-mix MCQs in normal mode."""
+    all_questions = load_json_list(QUESTIONS_PATH)
+    if not all_questions:
+        raise RuntimeError(f"No questions found in {QUESTIONS_PATH}")
 
+    used_ids: List[str] = [str(qid) for qid in load_json_list(USED_QUESTIONS_PATH)]
 
-def select_questions(all_q, used_ids, count, test_mode):
-    import random
     if test_mode:
-        return random.sample(all_q, min(TEST_QUESTION_COUNT, len(all_q))), used_ids
-    fresh = [q for q in all_q if q["id"] not in used_ids]
+        selected = list(all_questions)[:TEST_QUESTION_COUNT]
+        logger.info("[TEST MODE] Selected %d questions (used_questions.json will NOT be modified).", len(selected))
+        return selected, used_ids
+
+    used_set = set(used_ids)
+    fresh = [q for q in all_questions if str(q.get("id", "")) not in used_set]
     if not fresh:
-        log("All questions have been used - starting a new cycle (used list reset).")
-        used_ids = set()
-        fresh = list(all_q)
-    if len(fresh) < count:
-        log(f"WARNING: only {len(fresh)} fresh questions available (wanted {count}). "
-            "Add more to questions/master_questions.json.")
-    return random.sample(fresh, min(count, len(fresh))), used_ids
+        raise RuntimeError("No fresh unused questions remain. Add more MCQs or reset used_questions.json.")
+
+    random.shuffle(fresh)
+    target = max(1, limit)
+    if len(fresh) < target:
+        logger.warning(
+            "Only %d fresh questions available (requested %d). Proceeding with all %d fresh questions.",
+            len(fresh),
+            target,
+            len(fresh),
+        )
+        return fresh, used_ids
+
+    return fresh[:target], used_ids
 
 
-def save_used(used_ids):
-    tmp = USED_PATH.with_suffix(".json.tmp")
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(sorted(used_ids, key=lambda x: (str(type(x)), x)), fh, ensure_ascii=False, indent=2)
-        fh.write("\n")
-    os.replace(tmp, USED_PATH)
-    log(f"Saved {len(used_ids)} used question IDs")
+def save_used_questions(used_ids: List[str], newly_used: List[str]) -> None:
+    seen = set(used_ids)
+    merged = list(used_ids)
+    for qid in newly_used:
+        if qid not in seen:
+            merged.append(qid)
+            seen.add(qid)
+    with open(USED_QUESTIONS_PATH, "w", encoding="utf-8") as f:
+        json.dump(merged, f, ensure_ascii=False, indent=2)
+    logger.info("Updated %s (%d total used IDs).", USED_QUESTIONS_PATH.name, len(merged))
 
 
-# --------------------------------------------------------------------------- #
-# Show
-# --------------------------------------------------------------------------- #
-def play_still(enc, image, seconds, samples):
-    data = image.tobytes()
-    for i in range(seconds * FPS):
-        enc.write(data, audio_chunk(samples, i))
+# ---------------------------------------------------------------------------
+# FFmpeg Runner
+# ---------------------------------------------------------------------------
+def build_ffmpeg_command(audio_wav_path: Path, test_mode: bool, stream_key: str) -> List[str]:
+    """Construct FFmpeg command optimized for 2-core GitHub Actions runners."""
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-loglevel", "warning",
+        "-thread_queue_size", "64",
+        "-f", "rawvideo",
+        "-vcodec", "rawvideo",
+        "-pix_fmt", "rgb24",
+        "-s", f"{WIDTH}x{HEIGHT}",
+        "-r", str(FPS),
+        "-i", "pipe:0",
+        "-i", str(audio_wav_path),
+        "-c:v", "libx264",
+        "-preset", "veryfast",
+        "-tune", "stillimage",
+        "-pix_fmt", "yuv420p",
+        "-g", str(FPS * 2),
+        "-c:a", "aac",
+        "-b:a", "128k",
+        "-ar", str(SAMPLE_RATE),
+        "-ac", "1",
+        "-shortest",
+    ]
+
+    if test_mode:
+        out_file = str(BASE_DIR / "test_preview.mp4")
+        cmd += ["-f", "mp4", "-movflags", "+faststart", out_file]
+    else:
+        rtmp_url = f"rtmp://a.rtmp.youtube.com/live2/{stream_key}"
+        cmd += ["-b:v", "2500k", "-maxrate", "2500k", "-bufsize", "5000k", "-f", "flv", rtmp_url]
+
+    return cmd
 
 
-def run_show(enc, renderer, questions, scorer, asked, test_mode):
-    silent_intro = segment_audio(None, INTRO_SECONDS, False)
-    silent_outro = segment_audio(None, OUTRO_SECONDS, False)
-    tick = segment_audio(load_wav(TICK_PATH), COUNTDOWN_SECONDS, loop=True)
-    chime = segment_audio(load_wav(CHIME_PATH), REVEAL_SECONDS, loop=False)
-
-    log(f"Intro ({INTRO_SECONDS}s)")
-    play_still(enc, renderer.load_slide(INTRO_PATH, "intro"), INTRO_SECONDS, silent_intro)
-
-    total = len(questions)
-    for idx, q in enumerate(questions, 1):
-        log(f"Q {idx}/{total} (id={q['id']})")
-        asked.append(q["id"])
-
-        # ---- 12 s countdown ----
-        scorer.open_window(q["id"], q["answer"], time.time())
-        layer = renderer.question_layer(q, idx, total, reveal=False)
-        for s in range(COUNTDOWN_SECONDS):
-            base = renderer.compose_base(layer, scorer.top10(), secs_left=COUNTDOWN_SECONDS - s)
-            for k in range(FPS):
-                frame_no = s * FPS + k
-                frac = 1.0 - frame_no / (COUNTDOWN_SECONDS * FPS)
-                frame = renderer.bar_frame(base, frac)
-                enc.write(frame.tobytes(), audio_chunk(tick, frame_no))
-
-        # ---- 5 s answer reveal ----
-        layer = renderer.question_layer(q, idx, total, reveal=True)
-        letter = q["answer"]
-        text = q["options"][LETTERS.index(letter)]
-        for s in range(REVEAL_SECONDS):
-            base = renderer.compose_base(layer, scorer.top10(), reveal_letter=letter, reveal_text=text)
-            data = base.tobytes()
-            for k in range(FPS):
-                enc.write(data, audio_chunk(chime, s * FPS + k))
-
-    log(f"Outro ({OUTRO_SECONDS}s)")
-    play_still(enc, renderer.load_slide(OUTRO_PATH, "outro"), OUTRO_SECONDS, silent_outro)
+def pace_frame(frame_idx: int, start_time: float, real_time: bool) -> None:
+    """Pace frame emission at 24 fps during live RTMP streaming; run unthrottled in --test."""
+    if not real_time:
+        return
+    target_elapsed = frame_idx / FPS
+    now_elapsed = time.monotonic() - start_time
+    sleep_for = target_elapsed - now_elapsed
+    if sleep_for > 0:
+        time.sleep(sleep_for)
 
 
-def _raise_interrupt(signum, frame):  # noqa: ARG001
-    raise KeyboardInterrupt
-
-
-def main():
-    parser = argparse.ArgumentParser(description="THAMIZHAN RAJ ACADEMY - TNPSC live MCQ streamer")
-    parser.add_argument("--test", action="store_true",
-                        help="3 questions, write test_preview.mp4, dummy leaderboard, no chat, "
-                             "used_questions.json untouched")
-    parser.add_argument("--count", type=int, default=QUESTION_COUNT,
-                        help=f"questions in a normal run (default {QUESTION_COUNT})")
+# ---------------------------------------------------------------------------
+# Main Pipeline
+# ---------------------------------------------------------------------------
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description="THAMIZHAN RAJ ACADEMY - TNPSC 9:16 Vertical YouTube Live Streamer"
+    )
+    parser.add_argument(
+        "--test",
+        action="store_true",
+        help="Render 3 questions to local test_preview.mp4 with dummy leaderboard; do not touch used_questions.json.",
+    )
+    parser.add_argument(
+        "--limit",
+        type=int,
+        default=DEFAULT_QUESTION_LIMIT,
+        help=f"Maximum number of fresh MCQs to stream in live mode (default: {DEFAULT_QUESTION_LIMIT}).",
+    )
     args = parser.parse_args()
-    test_mode = args.test
-    signal.signal(signal.SIGTERM, _raise_interrupt)
+    test_mode = bool(args.test)
 
     stream_key = os.environ.get("YOUTUBE_STREAM_KEY", "").strip()
     video_id = os.environ.get("YOUTUBE_VIDEO_ID", "").strip()
+
     if not test_mode and not stream_key:
-        log("ERROR: YOUTUBE_STREAM_KEY is not set.")
-        return 2
+        logger.error("YOUTUBE_STREAM_KEY environment variable is required for live mode. Use --test for local preview.")
+        return 1
 
-    all_q = validate_questions(load_json_list(MASTER_PATH, []))
-    if not all_q:
-        log("ERROR: no valid questions in questions/master_questions.json")
-        return 2
-    used_ids = set(load_json_list(USED_PATH, []))
-    questions, used_ids = select_questions(all_q, used_ids, args.count, test_mode)
-    log(f"Mode: {'TEST' if test_mode else 'LIVE'} | {len(questions)} questions")
+    questions, existing_used_ids = select_questions(test_mode=test_mode, limit=args.limit)
+    total_q = len(questions)
 
-    renderer = Renderer()
-    scorer = Scorer()
-    stop_chat = threading.Event()
+    leaderboard = LeaderboardManager()
+    stop_event = threading.Event()
+    chat_thread: Optional[YouTubeChatListener] = None
+
     if test_mode:
-        scorer.preload(DUMMY_LEADERBOARD)
+        leaderboard.load_dummy_data()
     elif video_id:
-        ChatListener(video_id, scorer, stop_chat).start()
+        chat_thread = YouTubeChatListener(video_id=video_id, leaderboard=leaderboard, stop_event=stop_event)
+        chat_thread.start()
     else:
-        log("YOUTUBE_VIDEO_ID not set - live chat leaderboard disabled")
+        logger.warning("YOUTUBE_VIDEO_ID not set; live chat leaderboard listener disabled.")
 
-    enc = Encoder(test_mode, stream_key)
-    asked, exit_code = [], 0
-    try:
-        run_show(enc, renderer, questions, scorer, asked, test_mode)
-    except (BrokenPipeError, OSError) as exc:
-        log(f"ERROR: FFmpeg pipe closed unexpectedly: {exc}")
-        exit_code = 1
-    except KeyboardInterrupt:
-        log("Interrupted - shutting down")
-        exit_code = 130
-    finally:
-        stop_chat.set()
-        rc = enc.close()
-        if rc not in (0, None) and exit_code == 0:
-            log(f"ERROR: FFmpeg exited with code {rc}")
-            exit_code = 1
-        if not test_mode:
-            save_used(used_ids | set(asked))
-    if exit_code == 0:
-        log(f"Done: {TEST_OUTPUT.name} written" if test_mode else "Stream finished")
-    return exit_code
+    renderer = FrameRenderer()
+    intro_img = renderer.load_or_generate_slide(SLIDE_INTRO_PATH, is_intro=True)
+    outro_img = renderer.load_or_generate_slide(SLIDE_OUTRO_PATH, is_intro=False)
+
+    newly_used_ids: List[str] = []
+    frame_counter = 0
+
+    with tempfile.TemporaryDirectory(prefix="tnpsc_live_") as tmpdir:
+        audio_wav = Path(tmpdir) / "session_audio.wav"
+        build_session_audio_wav(audio_wav, num_questions=total_q)
+
+        cmd = build_ffmpeg_command(audio_wav_path=audio_wav, test_mode=test_mode, stream_key=stream_key)
+        logger.info("Starting FFmpeg 9:16 (%dx%d, %s mode)...", WIDTH, HEIGHT, "TEST MP4" if test_mode else "LIVE RTMP")
+
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
+        assert proc.stdin is not None
+        start_clock = time.monotonic()
+        real_time = not test_mode
+
+        try:
+            # 1) Intro Slide (15s)
+            intro_bytes = intro_img.tobytes()
+            for _ in range(INTRO_SECONDS * FPS):
+                proc.stdin.write(intro_bytes)
+                frame_counter += 1
+                pace_frame(frame_counter, start_clock, real_time)
+
+            # 2) Questions Loop
+            total_cd_frames = COUNTDOWN_SECONDS * FPS
+            for idx, q_data in enumerate(questions, start=1):
+                q_id = str(q_data.get("id", f"Q-{idx}"))
+                correct_ans = str(q_data.get("answer", "")).strip().upper()
+                logger.info("Streaming Question %d/%d (%s)", idx, total_q, q_id)
+
+                if not test_mode:
+                    leaderboard.start_question(q_id, correct_ans)
+
+                top_10 = leaderboard.get_top_10()
+                base_cd_img = renderer.render_question_base(
+                    q_index=idx,
+                    total_questions=total_q,
+                    question_data=q_data,
+                    leaderboard=top_10,
+                    revealed=False,
+                )
+
+                # 12-second countdown
+                for f in range(total_cd_frames):
+                    remaining_ratio = 1.0 - (f / max(1, total_cd_frames - 1))
+                    remaining_secs = max(0, COUNTDOWN_SECONDS - (f // FPS))
+                    frame_img = renderer.overlay_countdown(
+                        base_cd_img,
+                        remaining_ratio=remaining_ratio,
+                        remaining_secs=remaining_secs,
+                        revealed=False,
+                    )
+                    proc.stdin.write(frame_img.tobytes())
+                    frame_counter += 1
+                    pace_frame(frame_counter, start_clock, real_time)
+
+                # Tally answers right as countdown ends
+                if not test_mode:
+                    correct_cnt = leaderboard.close_and_score_question()
+                    logger.info("Question %s closed — %d correct live answer(s).", q_id, correct_cnt)
+
+                # 5-second answer reveal
+                updated_top_10 = leaderboard.get_top_10()
+                base_rev_img = renderer.render_question_base(
+                    q_index=idx,
+                    total_questions=total_q,
+                    question_data=q_data,
+                    leaderboard=updated_top_10,
+                    revealed=True,
+                )
+                rev_img = renderer.overlay_countdown(
+                    base_rev_img,
+                    remaining_ratio=1.0,
+                    remaining_secs=0,
+                    revealed=True,
+                )
+                rev_bytes = rev_img.tobytes()
+                for _ in range(REVEAL_SECONDS * FPS):
+                    proc.stdin.write(rev_bytes)
+                    frame_counter += 1
+                    pace_frame(frame_counter, start_clock, real_time)
+
+                newly_used_ids.append(q_id)
+
+            # 3) Outro Slide (15s)
+            outro_bytes = outro_img.tobytes()
+            for _ in range(OUTRO_SECONDS * FPS):
+                proc.stdin.write(outro_bytes)
+                frame_counter += 1
+                pace_frame(frame_counter, start_clock, real_time)
+
+            proc.stdin.close()
+            ret = proc.wait()
+            if ret != 0:
+                logger.error("FFmpeg exited with status %d", ret)
+                return ret
+
+        except BrokenPipeError:
+            logger.error("FFmpeg pipe broke unexpectedly.")
+            return 1
+        except KeyboardInterrupt:
+            logger.warning("Interrupted by user.")
+            if proc.stdin and not proc.stdin.closed:
+                proc.stdin.close()
+            proc.terminate()
+            proc.wait(timeout=5)
+            return 130
+        finally:
+            stop_event.set()
+            if chat_thread is not None:
+                chat_thread.join(timeout=2)
+
+    if test_mode:
+        out_path = BASE_DIR / "test_preview.mp4"
+        logger.info("[TEST MODE] Completed! 9:16 preview saved to: %s", out_path)
+    else:
+        save_used_questions(existing_used_ids, newly_used_ids)
+        logger.info("Live stream finished successfully!")
+
+    return 0
 
 
 if __name__ == "__main__":

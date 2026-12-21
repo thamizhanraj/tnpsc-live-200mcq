@@ -1,10 +1,8 @@
-# Sounds
+# Sounds Directory
 
-Place these two files here (WAV, 16-bit PCM, any sample rate / mono or stereo):
+Place your audio files in this folder (PCM WAV format recommended, 44100 Hz):
 
-| File            | Used for                                   | Length |
-|-----------------|--------------------------------------------|--------|
-| `tick_tock.wav` | 12-second countdown (looped/trimmed to fit) | ~12 s  |
-| `chime.wav`     | 5-second answer reveal                      | 1-5 s  |
+- `tick_tock.wav` — Played (looped/trimmed to exactly 12 seconds) during each question's countdown window.
+- `chime.wav` — Played (trimmed/padded to exactly 5 seconds) during each question's answer reveal.
 
-If a file is missing, `stream.py` automatically uses silent audio so the stream never crashes.
+> **Fallback behavior:** If either WAV file is missing, `stream.py` automatically generates clean silent fallback audio so `--test` and live runs never crash.
