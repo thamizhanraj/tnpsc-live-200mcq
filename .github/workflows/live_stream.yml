@@ -1,0 +1,66 @@
+name: TNPSC Live Stream (Manual 9:16 Vertical)
+
+on:
+  workflow_dispatch:
+    inputs:
+      question_limit:
+        description: 'Number of fresh MCQs to stream (e.g., 200, 500, 1000)'
+        required: true
+        default: '500'
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: tnpsc-live-stream
+  cancel-in-progress: false
+
+jobs:
+  stream:
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: true
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+          cache: 'pip'
+
+      - name: Install FFmpeg and Tamil shaping dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg libraqm0 libfribidi0 libharfbuzz0b fonts-noto-core
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run TNPSC 9:16 Live Stream
+        env:
+          YOUTUBE_STREAM_KEY: ${{ secrets.YOUTUBE_STREAM_KEY }}
+          YOUTUBE_VIDEO_ID: ${{ secrets.YOUTUBE_VIDEO_ID }}
+          QUESTION_LIMIT: ${{ github.event.inputs.question_limit }}
+        run: python stream.py --limit "${QUESTION_LIMIT:-500}"
+
+      - name: Commit and push updated used_questions.json
+        if: always()
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if [ -f used_questions.json ]; then
+            git add used_questions.json
+            if ! git diff --staged --quiet; then
+              git commit -m "chore: update used_questions.json after live stream [skip ci]"
+              git push
+            else
+              echo "No changes to used_questions.json."
+            fi
+          fi
