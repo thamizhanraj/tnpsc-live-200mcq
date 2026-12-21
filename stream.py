@@ -71,6 +71,25 @@ COLOR_RED = (239, 68, 68)          # Low-time countdown accent
 
 ANSWER_REGEX = re.compile(r"^\s*(?:option\s*)?([a-dA-D])\s*[\)\.\:\-]?\s*$")
 TAMIL_RUN_REGEX = re.compile(r"([\u0B80-\u0BFF]+)")
+
+CITE_TAG_REGEX = re.compile(r"\s*\[cite:[^\]]*\]")
+
+
+def clean_display_text(text: object) -> str:
+    """Strip stray [cite: ...] tags and collapse redundant whitespace."""
+    return " ".join(CITE_TAG_REGEX.sub("", str(text or "")).split())
+
+
+def normalize_options(options: object) -> Dict[str, str]:
+    """Accept both dict {'A': ...} and list [opt1, opt2, opt3, opt4] formats."""
+    keys = ["A", "B", "C", "D"]
+    if isinstance(options, dict):
+        return {k: clean_display_text(options.get(k, "")) for k in keys}
+    if isinstance(options, list):
+        return {keys[i]: clean_display_text(options[i]) if i < len(options) else "" for i in range(4)}
+    return {k: "" for k in keys}
+
+
 HAS_RAQM = bool(features.check("raqm"))
 
 logging.basicConfig(
@@ -590,7 +609,7 @@ class FrameRenderer:
         qw = int(draw.textlength(q_label, font=self.font_badge))
         draw.text((20 + (158 - qw) // 2, 75), q_label, font=self.font_badge, fill=COLOR_YELLOW)
 
-        subject = str(question_data.get("subject", "TNPSC GK")).strip()
+        subject = clean_display_text(question_data.get("subject", "TNPSC GK"))
         draw.rounded_rectangle([190, 68, 560, 106], radius=9, fill=COLOR_NAVY, outline=COLOR_NAVY_BORDER, width=2)
         st_f, sl_f, s_lines, _ = fit_mixed_text(
             draw, subject, self.tamil_font_path, self.latin_font_path, 350, 28, 19, 14
@@ -605,7 +624,7 @@ class FrameRenderer:
         q_top, q_bot = 136, 372
         draw.rounded_rectangle([pad, q_top, WIDTH - pad, q_bot], radius=16, fill=COLOR_NAVY, outline=COLOR_NAVY_BORDER, width=2)
 
-        q_text = str(question_data.get("question", "")).strip()
+        q_text = clean_display_text(question_data.get("question", ""))
         qt_f, ql_f, q_lines, q_line_h = fit_mixed_text(
             draw,
             q_text,
@@ -624,7 +643,7 @@ class FrameRenderer:
             qy += q_line_h
 
         # ---- 4 Stacked Option Cards (Mobile-Friendly) ----
-        options = question_data.get("options", {})
+        options = normalize_options(question_data.get("options", {}))
         correct_key = str(question_data.get("answer", "")).strip().upper()
         opt_keys = ["A", "B", "C", "D"]
         opt_h = 84
@@ -680,7 +699,7 @@ class FrameRenderer:
         info_y = 776
         info_h = 52
         if revealed:
-            source = str(question_data.get("source", "")).strip()
+            source = clean_display_text(question_data.get("source", ""))
             answer_banner = f"Answer: ({correct_key})  |  {source}" if source else f"Answer: ({correct_key})"
             draw.rounded_rectangle([pad, info_y, WIDTH - pad, info_y + info_h], radius=10, fill=COLOR_GREEN, outline=COLOR_YELLOW, width=2)
             self._draw_checkmark(draw, pad + 24, info_y + info_h // 2, 18, COLOR_YELLOW)
