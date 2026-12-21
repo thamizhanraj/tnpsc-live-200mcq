@@ -69,7 +69,14 @@ COLOR_MUTED = (203, 213, 225)      # Soft slate-white
 COLOR_BAR_BG = (60, 26, 42)        # Progress bar track
 COLOR_RED = (239, 68, 68)          # Low-time countdown accent
 
-ANSWER_REGEX = re.compile(r"^\s*(?:option\s*)?([a-dA-D])\s*[\)\.\:\-]?\s*$")
+ANSWER_WITH_QNUM_REGEX = re.compile(
+    r"^\s*(?:q(?:uestion)?\s*|#\s*)?(\d{1,4})\s*[\)\.\:\-\s]+(?:option\s*)?([a-dA-D])\s*[\)\.\:\-]?\s*$",
+    re.IGNORECASE,
+)
+ANSWER_ONLY_REGEX = re.compile(
+    r"^\s*(?:option\s*)?([a-dA-D])\s*[\)\.\:\-]?\s*$",
+    re.IGNORECASE,
+)
 TAMIL_RUN_REGEX = re.compile(r"([\u0B80-\u0BFF]+)")
 
 CITE_TAG_REGEX = re.compile(r"\s*\[cite:[^\]]*\]")
@@ -366,15 +373,15 @@ class ScoreEntry:
 
 
 class LeaderboardManager:
-    """Thread-safe tracker for student answers and Top 10 leaderboard."""
+    """Thread-safe tracker allowing late/catch-up answers by question number (e.g. '1 A') anytime."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._scores: Dict[str, ScoreEntry] = {}
-        self._current_q_id: Optional[str] = None
-        self._current_answer: Optional[str] = None
-        self._accepting_answers = False
-        self._submitted_users: Dict[str, Tuple[str, str, float]] = {}
+        self._answers_by_qnum: Dict[int, str] = {}
+        self._attempted: set = set()  # (user_id, q_num) prevents duplicate/spam attempts
+        self._current_q_num: Optional[int] = None
+        self._scored_total = 0
 
     def load_dummy_data(self) -> None:
         """Populate realistic Tamil student names/scores for --test visual verification."""
@@ -396,49 +403,66 @@ class LeaderboardManager:
             for idx, (uid, name, pts) in enumerate(dummy_students):
                 self._scores[uid] = ScoreEntry(name=name, score=pts, correct=pts, last_time=now + idx)
 
-    def start_question(self, q_id: str, correct_answer: str) -> None:
+    def register_shown_question(self, q_num: int, correct_answer: str) -> None:
+        """Register a question as soon as it appears on screen; stays open for the whole stream."""
         with self._lock:
-            self._current_q_id = q_id
-            self._current_answer = correct_answer.strip().upper()
-            self._submitted_users.clear()
-            self._accepting_answers = True
+            self._current_q_num = q_num
+            self._answers_by_qnum[q_num] = correct_answer.strip().upper()
 
     def record_comment(self, user_id: str, display_name: str, message: str) -> bool:
-        """Parse a live chat message for A/B/C/D; ignore duplicate answers per question."""
-        match = ANSWER_REGEX.match(message or "")
-        if not match:
+        """Parse '1 A' / 'Q12 B' (any shown question anytime) or plain 'A' (current question)."""
+        text = (message or "").strip()
+        if not text:
             return False
-        choice = match.group(1).upper()
+
+        q_num: Optional[int] = None
+        choice: Optional[str] = None
+
+        m_q = ANSWER_WITH_QNUM_REGEX.match(text)
+        if m_q:
+            q_num = int(m_q.group(1))
+            choice = m_q.group(2).upper()
+        else:
+            m_a = ANSWER_ONLY_REGEX.match(text)
+            if m_a:
+                choice = m_a.group(1).upper()
+
+        if choice is None:
+            return False
+
         clean_name = (display_name or "Student").strip() or "Student"
         if len(clean_name) > 20:
             clean_name = clean_name[:19] + "…"
 
         with self._lock:
-            if not self._accepting_answers or self._current_q_id is None:
+            if q_num is None:
+                q_num = self._current_q_num
+            if q_num is None or q_num not in self._answers_by_qnum:
                 return False
-            if user_id in self._submitted_users:
+
+            attempt_key = (user_id, q_num)
+            if attempt_key in self._attempted:
                 return False
-            self._submitted_users[user_id] = (clean_name, choice, time.monotonic())
+            self._attempted.add(attempt_key)
+
+            now = time.monotonic()
+            if user_id not in self._scores:
+                self._scores[user_id] = ScoreEntry(name=clean_name, score=0, correct=0, last_time=now)
+            else:
+                self._scores[user_id].name = clean_name
+
+            if choice == self._answers_by_qnum[q_num]:
+                self._scores[user_id].score += POINTS_PER_CORRECT
+                self._scores[user_id].correct += 1
+                self._scores[user_id].last_time = now
+                self._scored_total += 1
+                logger.info("SCORE +1 | %s -> Q%d (%s) | Total: %d", clean_name, q_num, choice, self._scores[user_id].score)
             return True
 
-    def close_and_score_question(self) -> int:
-        """Close the countdown window, award points for correct answers, return correct count."""
-        correct_count = 0
+    def get_stats(self) -> Tuple[int, int]:
+        """Return (unique_students, total_correct_answers)."""
         with self._lock:
-            self._accepting_answers = False
-            correct_ans = self._current_answer
-            for uid, (name, choice, ts) in self._submitted_users.items():
-                if uid not in self._scores:
-                    self._scores[uid] = ScoreEntry(name=name, score=0, correct=0, last_time=ts)
-                else:
-                    self._scores[uid].name = name
-                if choice == correct_ans:
-                    self._scores[uid].score += POINTS_PER_CORRECT
-                    self._scores[uid].correct += 1
-                    self._scores[uid].last_time = ts
-                    correct_count += 1
-            self._submitted_users.clear()
-        return correct_count
+            return len(self._scores), self._scored_total
 
     def get_top_10(self) -> List[Tuple[str, int]]:
         with self._lock:
@@ -471,6 +495,7 @@ class YouTubeChatListener(threading.Thread):
             try:
                 logger.info("Connecting pytchat to YouTube video ID: %s", self.video_id)
                 chat = pytchat.create(video_id=self.video_id)
+                logger.info("pytchat connected! Listening for QNo+Answer comments (e.g. 1 A)...")
                 backoff = 3
                 while chat.is_alive() and not self.stop_event.is_set():
                     for item in chat.get().sync_items():
@@ -709,7 +734,7 @@ class FrameRenderer:
             draw_mixed_text(draw, (pad + 44, info_y + 15), slines[0], sf_t, sf_l, COLOR_WHITE)
         else:
             draw.rounded_rectangle([pad, info_y, WIDTH - pad, info_y + info_h], radius=10, fill=COLOR_BG_DARK, outline=COLOR_YELLOW_DIM, width=1)
-            hint = "Live Chat-ல் A / B / C / D என Comment செய்யவும்!"
+            hint = "Comment: QNo + Answer  (e.g. 1 A  |  12 C)"
             hf_t, hf_l, hlines, _ = fit_mixed_text(
                 draw, hint, self.tamil_font_path, self.latin_font_path, content_w - 28, info_h - 12, 19, 14
             )
@@ -995,7 +1020,7 @@ def main() -> int:
                 logger.info("Streaming Question %d/%d (%s)", idx, total_q, q_id)
 
                 if not test_mode:
-                    leaderboard.start_question(q_id, correct_ans)
+                    leaderboard.register_shown_question(idx, correct_ans)
 
                 top_10 = leaderboard.get_top_10()
                 base_cd_img = renderer.render_question_base(
@@ -1020,10 +1045,10 @@ def main() -> int:
                     frame_counter += 1
                     pace_frame(frame_counter, start_clock, real_time)
 
-                # Tally answers right as countdown ends
+                # Log live chat score totals (questions remain open for late/catch-up answers)
                 if not test_mode:
-                    correct_cnt = leaderboard.close_and_score_question()
-                    logger.info("Question %s closed — %d correct live answer(s).", q_id, correct_cnt)
+                    u_cnt, c_cnt = leaderboard.get_stats()
+                    logger.info("Live leaderboard — %d student(s), %d total correct answer(s).", u_cnt, c_cnt)
 
                 # 5-second answer reveal
                 updated_top_10 = leaderboard.get_top_10()
