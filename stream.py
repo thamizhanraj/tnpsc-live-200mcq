@@ -523,88 +523,115 @@ class YouTubeChatListener(threading.Thread):
 # Vertical 9:16 Slide & Frame Renderer (720x1280, Pillow)
 # ---------------------------------------------------------------------------
 class FrameRenderer:
-    """Broadcast-pro minimal 9:16 vertical renderer for THAMIZHAN RAJ ACADEMY."""
+    """Broadcast-pro minimal dual-ratio renderer supporting 16:9 (1280x720) and 9:16 (720x1280)."""
 
-    def __init__(self) -> None:
+    def __init__(self, ratio: str = "16:9") -> None:
+        self.ratio = ratio if ratio in ("16:9", "9:16") else "16:9"
+        if self.ratio == "16:9":
+            self.width, self.height = 1280, 720
+        else:
+            self.width, self.height = 720, 1280
+
         self.tamil_font_path = resolve_tamil_font_path()
         self.latin_font_path = resolve_latin_font_path()
         logger.info(
-            "Fonts | Tamil: %s | Latin: %s | RAQM: %s",
+            "Layout: %s (%dx%d) | Tamil: %s | Latin: %s | RAQM: %s",
+            self.ratio,
+            self.width,
+            self.height,
             self.tamil_font_path or "default",
             self.latin_font_path or "default",
             HAS_RAQM,
         )
 
         # Crisp pro typography (compact header + smaller leaderboard text)
-        self.font_brand_sm = load_font(self.latin_font_path, 15)
+        self.font_brand_sm = load_font(self.latin_font_path, 16 if self.ratio == "16:9" else 15)
         self.font_badge = load_font(self.latin_font_path, 18)
         self.font_timer = load_font(self.latin_font_path, 23)
-        self.font_opt_key = load_font(self.latin_font_path, 24)
+        self.font_opt_key = load_font(self.latin_font_path, 23 if self.ratio == "16:9" else 24)
         self.font_lb_title = load_font(self.latin_font_path, 15)
         self.font_lb_hint = load_font(self.latin_font_path, 13)
         self.font_lb_rank = load_font(self.latin_font_path, 13)
         self.font_lb_score = load_font(self.latin_font_path, 14)
 
-        # Pre-render studio gradient background once (fast copy per question)
         self._studio_bg = self._build_studio_bg()
 
     def _build_studio_bg(self) -> Image.Image:
         """Build a rich dark-maroon to deep-obsidian gradient with soft radial spotlight."""
-        y_coords = np.linspace(0.0, 1.0, HEIGHT, dtype=np.float32)[:, None]
-        x_coords = np.linspace(0.0, 1.0, WIDTH, dtype=np.float32)[None, :]
+        y_coords = np.linspace(0.0, 1.0, self.height, dtype=np.float32)[:, None]
+        x_coords = np.linspace(0.0, 1.0, self.width, dtype=np.float32)[None, :]
 
-        # Base vertical gradient: #300F20 -> #1A0812 -> #0F050B
         top_c = np.array([48.0, 15.0, 32.0], dtype=np.float32)
         bot_c = np.array([15.0, 5.0, 11.0], dtype=np.float32)
         rgb = top_c[None, None, :] * (1.0 - y_coords[:, :, None]) + bot_c[None, None, :] * y_coords[:, :, None]
 
-        # Subtle warm studio glow behind question & options zone
-        dist_sq = ((x_coords - 0.5) / 0.55) ** 2 + ((y_coords - 0.30) / 0.28) ** 2
+        cx = 0.35 if self.ratio == "16:9" else 0.5
+        cy = 0.38 if self.ratio == "16:9" else 0.30
+        dist_sq = ((x_coords - cx) / 0.55) ** 2 + ((y_coords - cy) / 0.34) ** 2
         glow = np.exp(-dist_sq * 1.4)[:, :, None]
         glow_color = np.array([46.0, 18.0, 34.0], dtype=np.float32)
         rgb = np.clip(rgb + glow * glow_color, 0, 255).astype(np.uint8)
         return Image.fromarray(rgb, mode="RGB")
 
     def load_or_generate_slide(self, path: Path, is_intro: bool) -> Image.Image:
-        """Load 9:16 intro/outro PNG slide if present, else generate pro dark-maroon slide."""
+        """Load intro/outro PNG slide if present, else generate pro dark-maroon slide."""
         if path.exists():
             try:
                 img = Image.open(path).convert("RGB")
-                if img.size != (WIDTH, HEIGHT):
-                    img = img.resize((WIDTH, HEIGHT), Image.Resampling.LANCZOS)
+                if img.size != (self.width, self.height):
+                    img = img.resize((self.width, self.height), Image.Resampling.LANCZOS)
                 logger.info("Loaded slide image: %s", path.name)
                 return img
             except Exception as exc:
                 logger.warning("Failed to load slide %s (%s). Generating fallback slide.", path, exc)
 
-        logger.info("Generating fallback 9:16 %s slide.", "intro" if is_intro else "outro")
+        logger.info("Generating fallback %s %s slide.", self.ratio, "intro" if is_intro else "outro")
         img = self._studio_bg.copy()
         draw = ImageDraw.Draw(img)
 
-        draw.rectangle([0, 0, WIDTH, 8], fill=COLOR_YELLOW)
-        draw.rectangle([0, HEIGHT - 8, WIDTH, HEIGHT], fill=COLOR_YELLOW)
-        self._draw_shadow_card(draw, [44, 190, WIDTH - 44, HEIGHT - 190], radius=28, fill=(14, 30, 56), outline=COLOR_YELLOW, width=3)
+        w, h = self.width, self.height
+        draw.rectangle([0, 0, w, 8], fill=COLOR_YELLOW)
+        draw.rectangle([0, h - 8, w, h], fill=COLOR_YELLOW)
 
-        brand_f = load_font(self.latin_font_path, 38)
-        sub_f = load_font(self.latin_font_path, 34)
-        meta_f = load_font(self.latin_font_path, 22)
-        small_f = load_font(self.latin_font_path, 19)
+        if self.ratio == "16:9":
+            self._draw_shadow_card(draw, [90, 80, w - 90, h - 80], radius=26, fill=(14, 30, 56), outline=COLOR_YELLOW, width=3)
+            brand_f = load_font(self.latin_font_path, 44)
+            sub_f = load_font(self.latin_font_path, 38)
+            meta_f = load_font(self.latin_font_path, 24)
+            small_f = load_font(self.latin_font_path, 20)
 
-        self._draw_centered_text(draw, "THAMIZHAN RAJ", 340, brand_f, COLOR_YELLOW)
-        self._draw_centered_text(draw, "ACADEMY", 390, brand_f, COLOR_YELLOW)
-        self._draw_centered_text(draw, BRAND_HANDLE, 446, small_f, COLOR_MUTED)
-        draw.line([WIDTH // 2 - 140, 496, WIDTH // 2 + 140, 496], fill=COLOR_YELLOW, width=2)
-
-        if is_intro:
-            self._draw_centered_text(draw, "TNPSC LIVE TEST", 548, sub_f, COLOR_WHITE)
-            self._draw_centered_text(draw, "Comment: QNo + Answer  (e.g. 1 A)", 642, meta_f, COLOR_YELLOW)
-            self._draw_centered_text(draw, "15s Timer  |  8s Answer Reveal", 710, small_f, COLOR_MUTED)
-            self._draw_centered_text(draw, "Live Top 10 Leaderboard", 748, small_f, COLOR_MUTED)
+            self._draw_centered_text(draw, BRAND_NAME, 160, brand_f, COLOR_YELLOW)
+            self._draw_centered_text(draw, BRAND_HANDLE, 222, small_f, COLOR_MUTED)
+            draw.line([w // 2 - 200, 270, w // 2 + 200, 270], fill=COLOR_YELLOW, width=2)
+            if is_intro:
+                self._draw_centered_text(draw, "TNPSC LIVE TEST", 315, sub_f, COLOR_WHITE)
+                self._draw_centered_text(draw, "Comment: QNo + Answer  (e.g. 1 A)", 405, meta_f, COLOR_YELLOW)
+                self._draw_centered_text(draw, "15s Timer  |  8s Answer Reveal  |  Top 10 Leaderboard", 470, small_f, COLOR_MUTED)
+            else:
+                self._draw_centered_text(draw, "TEST COMPLETED", 315, sub_f, COLOR_WHITE)
+                self._draw_centered_text(draw, "Thank you for participating!", 405, meta_f, COLOR_YELLOW)
+                self._draw_centered_text(draw, f"Subscribe & Turn on Bell  |  {BRAND_HANDLE}", 470, small_f, COLOR_MUTED)
         else:
-            self._draw_centered_text(draw, "TEST COMPLETED", 548, sub_f, COLOR_WHITE)
-            self._draw_centered_text(draw, "Thank you for participating!", 645, meta_f, COLOR_YELLOW)
-            self._draw_centered_text(draw, "Subscribe & Turn on Bell", 712, small_f, COLOR_MUTED)
-            self._draw_centered_text(draw, BRAND_HANDLE, 748, small_f, COLOR_MUTED)
+            self._draw_shadow_card(draw, [44, 190, w - 44, h - 190], radius=28, fill=(14, 30, 56), outline=COLOR_YELLOW, width=3)
+            brand_f = load_font(self.latin_font_path, 38)
+            sub_f = load_font(self.latin_font_path, 34)
+            meta_f = load_font(self.latin_font_path, 22)
+            small_f = load_font(self.latin_font_path, 19)
+
+            self._draw_centered_text(draw, "THAMIZHAN RAJ", 340, brand_f, COLOR_YELLOW)
+            self._draw_centered_text(draw, "ACADEMY", 390, brand_f, COLOR_YELLOW)
+            self._draw_centered_text(draw, BRAND_HANDLE, 446, small_f, COLOR_MUTED)
+            draw.line([w // 2 - 140, 496, w // 2 + 140, 496], fill=COLOR_YELLOW, width=2)
+            if is_intro:
+                self._draw_centered_text(draw, "TNPSC LIVE TEST", 548, sub_f, COLOR_WHITE)
+                self._draw_centered_text(draw, "Comment: QNo + Answer  (e.g. 1 A)", 642, meta_f, COLOR_YELLOW)
+                self._draw_centered_text(draw, "15s Timer  |  8s Answer Reveal", 710, small_f, COLOR_MUTED)
+                self._draw_centered_text(draw, "Live Top 10 Leaderboard", 748, small_f, COLOR_MUTED)
+            else:
+                self._draw_centered_text(draw, "TEST COMPLETED", 548, sub_f, COLOR_WHITE)
+                self._draw_centered_text(draw, "Thank you for participating!", 645, meta_f, COLOR_YELLOW)
+                self._draw_centered_text(draw, "Subscribe & Turn on Bell", 712, small_f, COLOR_MUTED)
+                self._draw_centered_text(draw, BRAND_HANDLE, 748, small_f, COLOR_MUTED)
 
         return img
 
@@ -617,13 +644,12 @@ class FrameRenderer:
         outline: Tuple[int, int, int],
         width: int = 2,
     ) -> None:
-        """Draw a clean elevated card with a subtle dark drop shadow."""
         x1, y1, x2, y2 = box
         draw.rounded_rectangle([x1 + 2, y1 + 5, x2 + 2, y2 + 5], radius=radius, fill=(8, 4, 9))
         draw.rounded_rectangle([x1, y1, x2, y2], radius=radius, fill=fill, outline=outline, width=width)
 
-    @staticmethod
     def _draw_centered_text(
+        self,
         draw: ImageDraw.ImageDraw,
         text: str,
         y: int,
@@ -631,11 +657,10 @@ class FrameRenderer:
         fill: Tuple[int, int, int],
     ) -> None:
         tw = int(draw.textlength(text, font=font))
-        draw.text(((WIDTH - tw) // 2, y), text, font=font, fill=fill)
+        draw.text(((self.width - tw) // 2, y), text, font=font, fill=fill)
 
     @staticmethod
     def _draw_checkmark(draw: ImageDraw.ImageDraw, cx: int, cy: int, size: int, color: Tuple[int, int, int]) -> None:
-        """Draw a crisp vector checkmark without relying on font glyph support."""
         pts = [
             (cx - int(size * 0.45), cy + int(size * 0.02)),
             (cx - int(size * 0.12), cy + int(size * 0.36)),
@@ -651,32 +676,236 @@ class FrameRenderer:
         leaderboard: List[Tuple[str, int]],
         revealed: bool = False,
     ) -> Image.Image:
-        """Render clean pro 9:16 layout: minimal header, question, 4 options, compact Top 10."""
+        if self.ratio == "16:9":
+            return self._render_question_16x9(q_index, total_questions, question_data, leaderboard, revealed)
+        return self._render_question_9x16(q_index, total_questions, question_data, leaderboard, revealed)
+
+    def _render_header(self, draw: ImageDraw.ImageDraw, q_index: int, total_questions: int, header_h: int, pad: int) -> None:
+        w = self.width
+        draw.rectangle([0, 0, w, header_h], fill=(16, 6, 12))
+        draw.rectangle([0, header_h - 2, w, header_h], fill=(92, 54, 72))
+
+        pill_y1 = (header_h - 36) // 2
+        pill_y2 = pill_y1 + 36
+        draw.rounded_rectangle([pad, pill_y1, pad + 132, pill_y2], radius=18, fill=(22, 42, 74), outline=COLOR_YELLOW, width=2)
+        q_label = f"Q {q_index}/{total_questions}"
+        qw = int(draw.textlength(q_label, font=self.font_badge))
+        draw.text((pad + (132 - qw) // 2, pill_y1 + 8), q_label, font=self.font_badge, fill=COLOR_YELLOW)
+
+        self._draw_centered_text(draw, BRAND_NAME, (header_h - 18) // 2 + 1, self.font_brand_sm, (230, 200, 120))
+
+    def _render_option_card(
+        self,
+        draw: ImageDraw.ImageDraw,
+        x1: int,
+        y1: int,
+        x2: int,
+        y2: int,
+        key: str,
+        opt_text: str,
+        revealed: bool,
+        correct_key: str,
+        start_size: int = 24,
+    ) -> None:
+        card_h = y2 - y1
+        card_w = x2 - x1
+        is_correct = revealed and key == correct_key
+        if is_correct:
+            fill = (14, 94, 54)
+            outline = COLOR_YELLOW
+            border_w = 3
+            badge_bg = COLOR_YELLOW
+            badge_fg = (14, 24, 38)
+            text_color = COLOR_WHITE
+            text_max_w = card_w - 138
+        elif revealed:
+            fill = (18, 30, 48)
+            outline = (42, 58, 82)
+            border_w = 1
+            badge_bg = (46, 62, 86)
+            badge_fg = (148, 163, 184)
+            text_color = (148, 163, 184)
+            text_max_w = card_w - 102
+        else:
+            fill = (20, 42, 74)
+            outline = (52, 90, 140)
+            border_w = 2
+            badge_bg = COLOR_YELLOW
+            badge_fg = (16, 20, 32)
+            text_color = COLOR_WHITE
+            text_max_w = card_w - 102
+
+        self._draw_shadow_card(draw, [x1, y1, x2, y2], radius=14, fill=fill, outline=outline, width=border_w)
+
+        b_size = min(52, card_h - 24)
+        bx1 = x1 + 16
+        by1 = y1 + (card_h - b_size) // 2
+        draw.rounded_rectangle([bx1, by1, bx1 + b_size, by1 + b_size], radius=12, fill=badge_bg)
+        kw = int(draw.textlength(key, font=self.font_opt_key))
+        draw.text((bx1 + (b_size - kw) // 2, by1 + (b_size - 24) // 2), key, font=self.font_opt_key, fill=badge_fg)
+
+        ot_f, ol_f, o_lines, o_line_h = fit_mixed_text(
+            draw,
+            opt_text,
+            self.tamil_font_path,
+            self.latin_font_path,
+            max_width=text_max_w,
+            max_height=card_h - 16,
+            start_size=start_size,
+            min_size=15,
+            line_spacing=1.26,
+        )
+        total_oh = len(o_lines) * o_line_h
+        oty = y1 + (card_h - total_oh) // 2
+        tx = bx1 + b_size + 18
+        for line in o_lines:
+            draw_mixed_text(draw, (tx, oty), line, ot_f, ol_f, text_color)
+            oty += o_line_h
+
+        if is_correct:
+            cx, cy = x2 - 32, y1 + card_h // 2
+            draw.ellipse([cx - 17, cy - 17, cx + 17, cy + 17], fill=COLOR_YELLOW)
+            self._draw_checkmark(draw, cx, cy, 16, (14, 70, 40))
+
+    def _render_leaderboard_row(
+        self,
+        draw: ImageDraw.ImageDraw,
+        rx: int,
+        ry: int,
+        col_w: int,
+        row_h: int,
+        rank: int,
+        row_idx: int,
+        leaderboard: List[Tuple[str, int]],
+    ) -> None:
+        medal_colors = {
+            1: (255, 212, 38),
+            2: (209, 217, 230),
+            3: (218, 148, 86),
+        }
+        if rank == 1:
+            row_bg, row_outline = (58, 42, 18), (160, 126, 36)
+        elif rank == 2:
+            row_bg, row_outline = (34, 48, 70), (92, 112, 142)
+        elif rank == 3:
+            row_bg, row_outline = (48, 34, 28), (128, 86, 56)
+        else:
+            row_bg = (19, 34, 58) if row_idx % 2 == 0 else (16, 29, 50)
+            row_outline = (34, 54, 84)
+
+        inner_h = row_h - 8
+        draw.rounded_rectangle([rx, ry, rx + col_w, ry + inner_h], radius=10, fill=row_bg, outline=row_outline, width=1)
+        ty = ry + (inner_h - 16) // 2
+
+        if rank <= len(leaderboard):
+            name, score = leaderboard[rank - 1]
+            r_col = medal_colors.get(rank, (148, 163, 184))
+            draw.text((rx + 10, ty), f"{rank:>2}.", font=self.font_lb_rank, fill=r_col)
+
+            nt_f, nl_f, n_lines, _ = fit_mixed_text(
+                draw, name, self.tamil_font_path, self.latin_font_path, col_w - 86, 24, 14, 12
+            )
+            draw_mixed_text(draw, (rx + 38, ty - 1), n_lines[0], nt_f, nl_f, (241, 245, 249))
+
+            sc_text = f"{score}"
+            sw = int(draw.textlength(sc_text, font=self.font_lb_score))
+            pill_x1 = rx + col_w - max(36, sw + 16) - 8
+            py1 = ry + (inner_h - 24) // 2
+            draw.rounded_rectangle([pill_x1, py1, rx + col_w - 8, py1 + 24], radius=12, fill=(10, 20, 36))
+            draw.text((pill_x1 + ((rx + col_w - 8 - pill_x1) - sw) // 2, py1 + 4), sc_text, font=self.font_lb_score, fill=COLOR_YELLOW)
+        else:
+            draw.text((rx + 10, ty), f"{rank:>2}.", font=self.font_lb_rank, fill=(84, 104, 134))
+            draw.text((rx + 38, ty), "—", font=self.font_lb_rank, fill=(84, 104, 134))
+            draw.text((rx + col_w - 24, ty), "0", font=self.font_lb_score, fill=(84, 104, 134))
+
+    def _render_question_16x9(
+        self,
+        q_index: int,
+        total_questions: int,
+        question_data: dict,
+        leaderboard: List[Tuple[str, int]],
+        revealed: bool,
+    ) -> Image.Image:
         img = self._studio_bg.copy()
         draw = ImageDraw.Draw(img)
 
         pad = 24
-        content_w = WIDTH - pad * 2
+        self._render_header(draw, q_index, total_questions, header_h=60, pad=pad)
 
-        # ---- 1. Minimal Single-Row Pro Top Bar (height 68px) ----
-        draw.rectangle([0, 0, WIDTH, 68], fill=(16, 6, 12))
-        draw.rectangle([0, 66, WIDTH, 68], fill=(92, 54, 72))
+        # Left main zone (Question + 4 stacked Options)
+        left_x1, left_x2 = pad, 888
+        left_w = left_x2 - left_x1
 
-        # Left: Q counter pill
-        draw.rounded_rectangle([pad, 16, pad + 132, 52], radius=18, fill=(22, 42, 74), outline=COLOR_YELLOW, width=2)
-        q_label = f"Q {q_index}/{total_questions}"
-        qw = int(draw.textlength(q_label, font=self.font_badge))
-        draw.text((pad + (132 - qw) // 2, 24), q_label, font=self.font_badge, fill=COLOR_YELLOW)
+        q_top, q_bot = 80, 306
+        self._draw_shadow_card(draw, [left_x1, q_top, left_x2, q_bot], radius=18, fill=(14, 30, 56), outline=(58, 96, 148), width=2)
+        draw.rounded_rectangle([left_x1 + 28, q_top, left_x2 - 28, q_top + 5], radius=2, fill=COLOR_YELLOW)
 
-        # Center: Understated brand name
-        self._draw_centered_text(draw, BRAND_NAME, 26, self.font_brand_sm, (230, 200, 120))
-        # (Right side timer pill is drawn dynamically in overlay_countdown)
+        q_text = clean_display_text(question_data.get("question", ""))
+        qt_f, ql_f, q_lines, q_line_h = fit_mixed_text(
+            draw,
+            q_text,
+            self.tamil_font_path,
+            self.latin_font_path,
+            max_width=left_w - 52,
+            max_height=(q_bot - q_top) - 40,
+            start_size=30,
+            min_size=18,
+            line_spacing=1.34,
+        )
+        total_qh = len(q_lines) * q_line_h
+        qy = q_top + ((q_bot - q_top) - total_qh) // 2 + 2
+        for line in q_lines:
+            draw_mixed_text(draw, (left_x1 + 26, qy), line, qt_f, ql_f, COLOR_WHITE)
+            qy += q_line_h
 
-        # ---- 2. Elevated Question Card ----
+        options = normalize_options(question_data.get("options", {}))
+        correct_key = str(question_data.get("answer", "")).strip().upper()
+        opt_h, opt_gap, opt_y = 76, 12, 324
+        for key in ["A", "B", "C", "D"]:
+            self._render_option_card(
+                draw, left_x1, opt_y, left_x2, opt_y + opt_h, key, str(options.get(key, "")).strip(), revealed, correct_key, start_size=23
+            )
+            opt_y += opt_h + opt_gap
+
+        # Right sidebar (Compact 1-column Top 10 Leaderboard)
+        lb_x, lb_y, lb_w, lb_h = 910, 80, self.width - pad - 910, 584
+        self._draw_shadow_card(draw, [lb_x, lb_y, lb_x + lb_w, lb_y + lb_h], radius=18, fill=(13, 25, 44), outline=(72, 92, 126), width=2)
+
+        draw.rounded_rectangle([lb_x, lb_y, lb_x + lb_w, lb_y + 42], radius=16, fill=(26, 44, 74))
+        draw.rectangle([lb_x, lb_y + 24, lb_x + lb_w, lb_y + 42], fill=(26, 44, 74))
+        draw.line([lb_x + 1, lb_y + 42, lb_x + lb_w - 1, lb_y + 42], fill=(72, 92, 126), width=1)
+        draw.text((lb_x + 16, lb_y + 13), "TOP 10", font=self.font_lb_title, fill=COLOR_YELLOW)
+        hint_txt = "Comment: 1 A"
+        hw = int(draw.textlength(hint_txt, font=self.font_lb_hint))
+        draw.text((lb_x + lb_w - 16 - hw, lb_y + 14), hint_txt, font=self.font_lb_hint, fill=(180, 198, 224))
+
+        row_h = 52
+        row_start_y = lb_y + 52
+        for idx in range(10):
+            self._render_leaderboard_row(draw, lb_x + 12, row_start_y + idx * row_h, lb_w - 24, row_h, idx + 1, idx, leaderboard)
+
+        # Bottom thin progress bar track
+        draw.rounded_rectangle([pad, 684, self.width - pad, 700], radius=8, fill=(44, 22, 34), outline=(86, 50, 68), width=1)
+        return img
+
+    def _render_question_9x16(
+        self,
+        q_index: int,
+        total_questions: int,
+        question_data: dict,
+        leaderboard: List[Tuple[str, int]],
+        revealed: bool,
+    ) -> Image.Image:
+        img = self._studio_bg.copy()
+        draw = ImageDraw.Draw(img)
+
+        pad = 24
+        content_w = self.width - pad * 2
+        self._render_header(draw, q_index, total_questions, header_h=68, pad=pad)
+
         q_top, q_bot = 88, 376
-        self._draw_shadow_card(draw, [pad, q_top, WIDTH - pad, q_bot], radius=20, fill=(14, 30, 56), outline=(58, 96, 148), width=2)
-        # Sleek gold accent strip at top of question card
-        draw.rounded_rectangle([pad + 28, q_top, WIDTH - pad - 28, q_top + 5], radius=2, fill=COLOR_YELLOW)
+        self._draw_shadow_card(draw, [pad, q_top, self.width - pad, q_bot], radius=20, fill=(14, 30, 56), outline=(58, 96, 148), width=2)
+        draw.rounded_rectangle([pad + 28, q_top, self.width - pad - 28, q_top + 5], radius=2, fill=COLOR_YELLOW)
 
         q_text = clean_display_text(question_data.get("question", ""))
         qt_f, ql_f, q_lines, q_line_h = fit_mixed_text(
@@ -696,146 +925,38 @@ class FrameRenderer:
             draw_mixed_text(draw, (pad + 26, qy), line, qt_f, ql_f, COLOR_WHITE)
             qy += q_line_h
 
-        # ---- 3. Four Sleek Option Cards ----
         options = normalize_options(question_data.get("options", {}))
         correct_key = str(question_data.get("answer", "")).strip().upper()
-        opt_keys = ["A", "B", "C", "D"]
-        opt_h = 92
-        opt_gap = 14
-        opt_y = 398
-
-        for key in opt_keys:
-            opt_text = str(options.get(key, "")).strip()
-            is_correct = revealed and key == correct_key
-            if is_correct:
-                fill = (14, 94, 54)          # Rich emerald green
-                outline = COLOR_YELLOW
-                border_w = 3
-                badge_bg = COLOR_YELLOW
-                badge_fg = (14, 24, 38)
-                text_color = COLOR_WHITE
-                text_max_w = content_w - 138  # leave room for right checkmark
-            elif revealed:
-                fill = (18, 30, 48)          # Soft dimmed navy
-                outline = (42, 58, 82)
-                border_w = 1
-                badge_bg = (46, 62, 86)
-                badge_fg = (148, 163, 184)
-                text_color = (148, 163, 184)
-                text_max_w = content_w - 102
-            else:
-                fill = (20, 42, 74)          # Crisp dark navy
-                outline = (52, 90, 140)
-                border_w = 2
-                badge_bg = COLOR_YELLOW
-                badge_fg = (16, 20, 32)
-                text_color = COLOR_WHITE
-                text_max_w = content_w - 102
-
-            self._draw_shadow_card(draw, [pad, opt_y, WIDTH - pad, opt_y + opt_h], radius=16, fill=fill, outline=outline, width=border_w)
-
-            # Key badge
-            draw.rounded_rectangle([pad + 16, opt_y + 19, pad + 70, opt_y + 73], radius=13, fill=badge_bg)
-            kw = int(draw.textlength(key, font=self.font_opt_key))
-            draw.text((pad + 16 + (54 - kw) // 2, opt_y + 31), key, font=self.font_opt_key, fill=badge_fg)
-
-            # Option text
-            ot_f, ol_f, o_lines, o_line_h = fit_mixed_text(
-                draw,
-                opt_text,
-                self.tamil_font_path,
-                self.latin_font_path,
-                max_width=text_max_w,
-                max_height=opt_h - 18,
-                start_size=24,
-                min_size=16,
-                line_spacing=1.28,
+        opt_h, opt_gap, opt_y = 92, 14, 398
+        for key in ["A", "B", "C", "D"]:
+            self._render_option_card(
+                draw, pad, opt_y, self.width - pad, opt_y + opt_h, key, str(options.get(key, "")).strip(), revealed, correct_key, start_size=24
             )
-            total_oh = len(o_lines) * o_line_h
-            oty = opt_y + (opt_h - total_oh) // 2
-            for line in o_lines:
-                draw_mixed_text(draw, (pad + 86, oty), line, ot_f, ol_f, text_color)
-                oty += o_line_h
-
-            # Crisp vector checkmark badge on winning option during reveal
-            if is_correct:
-                cx, cy = WIDTH - pad - 32, opt_y + opt_h // 2
-                draw.ellipse([cx - 17, cy - 17, cx + 17, cy + 17], fill=COLOR_YELLOW)
-                self._draw_checkmark(draw, cx, cy, 16, (14, 70, 40))
-
             opt_y += opt_h + opt_gap
 
-        # ---- 4. Compact Pro Top 10 Leaderboard (Smaller Text) ----
         lb_x, lb_y, lb_w, lb_h = pad, 840, content_w, 344
         self._draw_shadow_card(draw, [lb_x, lb_y, lb_x + lb_w, lb_y + lb_h], radius=18, fill=(13, 25, 44), outline=(72, 92, 126), width=2)
 
-        # Sleek minimal header strip
         draw.rounded_rectangle([lb_x, lb_y, lb_x + lb_w, lb_y + 40], radius=16, fill=(26, 44, 74))
         draw.rectangle([lb_x, lb_y + 22, lb_x + lb_w, lb_y + 40], fill=(26, 44, 74))
         draw.line([lb_x + 1, lb_y + 40, lb_x + lb_w - 1, lb_y + 40], fill=(72, 92, 126), width=1)
         draw.text((lb_x + 18, lb_y + 12), "TOP 10 LEADERBOARD", font=self.font_lb_title, fill=COLOR_YELLOW)
-
         hint_txt = "Comment: 1 A"
         hw = int(draw.textlength(hint_txt, font=self.font_lb_hint))
         draw.text((lb_x + lb_w - 18 - hw, lb_y + 13), hint_txt, font=self.font_lb_hint, fill=(180, 198, 224))
 
-        # 2x5 compact rows with smaller crisp fonts
         col_gap = 10
         col_w = (lb_w - 24 - col_gap) // 2
         row_h = 56
         row_start_y = lb_y + 50
-
-        medal_colors = {
-            1: (255, 212, 38),   # Gold
-            2: (209, 217, 230),  # Silver
-            3: (218, 148, 86),   # Bronze
-        }
-
         for idx in range(10):
-            rank = idx + 1
             col = 0 if idx < 5 else 1
             row = idx if idx < 5 else idx - 5
-            rx = lb_x + 12 + col * (col_w + col_gap)
-            ry = row_start_y + row * row_h
+            self._render_leaderboard_row(
+                draw, lb_x + 12 + col * (col_w + col_gap), row_start_y + row * row_h, col_w, row_h, idx + 1, row, leaderboard
+            )
 
-            if rank == 1:
-                row_bg = (58, 42, 18)
-                row_outline = (160, 126, 36)
-            elif rank == 2:
-                row_bg = (34, 48, 70)
-                row_outline = (92, 112, 142)
-            elif rank == 3:
-                row_bg = (48, 34, 28)
-                row_outline = (128, 86, 56)
-            else:
-                row_bg = (19, 34, 58) if row % 2 == 0 else (16, 29, 50)
-                row_outline = (34, 54, 84)
-
-            draw.rounded_rectangle([rx, ry, rx + col_w, ry + row_h - 8], radius=10, fill=row_bg, outline=row_outline, width=1)
-
-            if rank <= len(leaderboard):
-                name, score = leaderboard[rank - 1]
-                r_col = medal_colors.get(rank, (148, 163, 184))
-                draw.text((rx + 10, ry + 16), f"{rank:>2}.", font=self.font_lb_rank, fill=r_col)
-
-                nt_f, nl_f, n_lines, _ = fit_mixed_text(
-                    draw, name, self.tamil_font_path, self.latin_font_path, col_w - 86, 24, 14, 12
-                )
-                draw_mixed_text(draw, (rx + 38, ry + 15), n_lines[0], nt_f, nl_f, (241, 245, 249))
-
-                sc_text = f"{score}"
-                sw = int(draw.textlength(sc_text, font=self.font_lb_score))
-                # Tiny pill for score
-                pill_x1 = rx + col_w - max(36, sw + 16) - 8
-                draw.rounded_rectangle([pill_x1, ry + 12, rx + col_w - 8, ry + 36], radius=12, fill=(10, 20, 36))
-                draw.text((pill_x1 + ((rx + col_w - 8 - pill_x1) - sw) // 2, ry + 16), sc_text, font=self.font_lb_score, fill=COLOR_YELLOW)
-            else:
-                draw.text((rx + 10, ry + 16), f"{rank:>2}.", font=self.font_lb_rank, fill=(84, 104, 134))
-                draw.text((rx + 38, ry + 16), "—", font=self.font_lb_rank, fill=(84, 104, 134))
-                draw.text((rx + col_w - 24, ry + 16), "0", font=self.font_lb_score, fill=(84, 104, 134))
-
-        # ---- 5. Sleek Thin Progress Bar Track ----
-        draw.rounded_rectangle([pad, 1218, WIDTH - pad, 1236], radius=9, fill=(44, 22, 34), outline=(86, 50, 68), width=1)
+        draw.rounded_rectangle([pad, 1218, self.width - pad, 1236], radius=9, fill=(44, 22, 34), outline=(86, 50, 68), width=1)
         return img
 
     def overlay_countdown(
@@ -845,47 +966,45 @@ class FrameRenderer:
         remaining_secs: int,
         revealed: bool = False,
     ) -> Image.Image:
-        """Fast overlay updating only the sleek header timer pill and bottom progress bar."""
         frame = base_img.copy()
         draw = ImageDraw.Draw(frame)
 
         pad = 24
-        # Header-right timer pill
+        header_h = 60 if self.ratio == "16:9" else 68
+        pill_y1 = (header_h - 36) // 2
+        pill_y2 = pill_y1 + 36
+
         if revealed:
-            pill_fill = COLOR_GREEN
-            pill_text = "ANS"
-            text_color = COLOR_WHITE
+            pill_fill, pill_text, text_color = COLOR_GREEN, "ANS", COLOR_WHITE
         elif remaining_secs <= 4:
-            pill_fill = COLOR_RED
-            pill_text = f"{max(0, remaining_secs):02d}s"
-            text_color = COLOR_WHITE
+            pill_fill, pill_text, text_color = COLOR_RED, f"{max(0, remaining_secs):02d}s", COLOR_WHITE
         else:
-            pill_fill = COLOR_YELLOW
-            pill_text = f"{max(0, remaining_secs):02d}s"
-            text_color = (16, 20, 32)
+            pill_fill, pill_text, text_color = COLOR_YELLOW, f"{max(0, remaining_secs):02d}s", (16, 20, 32)
 
-        px1, py1, px2, py2 = WIDTH - pad - 102, 16, WIDTH - pad, 52
-        draw.rounded_rectangle([px1, py1, px2, py2], radius=18, fill=pill_fill)
+        px1, px2 = self.width - pad - 102, self.width - pad
+        draw.rounded_rectangle([px1, pill_y1, px2, pill_y2], radius=18, fill=pill_fill)
         pw = int(draw.textlength(pill_text, font=self.font_timer))
-        draw.text((px1 + (102 - pw) // 2, py1 + 6), pill_text, font=self.font_timer, fill=text_color)
+        draw.text((px1 + (102 - pw) // 2, pill_y1 + 6), pill_text, font=self.font_timer, fill=text_color)
 
-        # Thin modern shrinking progress bar
-        track_x1, track_y1, track_x2, track_y2 = pad + 2, 1220, WIDTH - pad - 2, 1234
+        if self.ratio == "16:9":
+            track_x1, track_y1, track_x2, track_y2, rad = pad + 2, 686, self.width - pad - 2, 698, 6
+        else:
+            track_x1, track_y1, track_x2, track_y2, rad = pad + 2, 1220, self.width - pad - 2, 1234, 7
+
         max_bar_w = track_x2 - track_x1
-        draw.rounded_rectangle([track_x1, track_y1, track_x2, track_y2], radius=7, fill=(44, 22, 34))
+        draw.rounded_rectangle([track_x1, track_y1, track_x2, track_y2], radius=rad, fill=(44, 22, 34))
 
         ratio = max(0.0, min(1.0, remaining_ratio))
         bar_w = int(max_bar_w * ratio)
         if revealed:
-            bar_color = COLOR_GREEN
-            bar_w = max_bar_w
+            bar_color, bar_w = COLOR_GREEN, max_bar_w
         elif remaining_secs <= 4:
             bar_color = COLOR_RED
         else:
             bar_color = COLOR_YELLOW
 
         if bar_w > 6:
-            draw.rounded_rectangle([track_x1, track_y1, track_x1 + bar_w, track_y2], radius=7, fill=bar_color)
+            draw.rounded_rectangle([track_x1, track_y1, track_x1 + bar_w, track_y2], radius=rad, fill=bar_color)
 
         return frame
 
@@ -948,7 +1067,7 @@ def save_used_questions(used_ids: List[str], newly_used: List[str]) -> None:
 # ---------------------------------------------------------------------------
 # FFmpeg Runner
 # ---------------------------------------------------------------------------
-def build_ffmpeg_command(audio_wav_path: Path, test_mode: bool, stream_key: str) -> List[str]:
+def build_ffmpeg_command(audio_wav_path: Path, test_mode: bool, stream_key: str, width: int, height: int) -> List[str]:
     """Construct FFmpeg command optimized for 2-core GitHub Actions runners."""
     cmd = [
         "ffmpeg",
@@ -958,7 +1077,7 @@ def build_ffmpeg_command(audio_wav_path: Path, test_mode: bool, stream_key: str)
         "-f", "rawvideo",
         "-vcodec", "rawvideo",
         "-pix_fmt", "rgb24",
-        "-s", f"{WIDTH}x{HEIGHT}",
+        "-s", f"{width}x{height}",
         "-r", str(FPS),
         "-i", "pipe:0",
         "-i", str(audio_wav_path),
@@ -1008,6 +1127,12 @@ def main() -> int:
         help="Render 3 questions to local test_preview.mp4 with dummy leaderboard; do not touch used_questions.json.",
     )
     parser.add_argument(
+        "--ratio",
+        choices=["16:9", "9:16"],
+        default="16:9",
+        help="Video aspect ratio: 16:9 (1280x720, default) or 9:16 (720x1280 vertical).",
+    )
+    parser.add_argument(
         "--limit",
         type=int,
         default=DEFAULT_QUESTION_LIMIT,
@@ -1016,7 +1141,7 @@ def main() -> int:
     args = parser.parse_args()
     test_mode = bool(args.test)
 
-    stream_key = os.environ.get("YOUTUBE_STREAM_KEY", "").strip()
+    stream_key = (os.environ.get("YOUTUBE_STREAM_KEY", "").strip().splitlines() or [""])[0].strip()
     video_id = os.environ.get("YOUTUBE_VIDEO_ID", "").strip()
 
     if not test_mode and not stream_key:
@@ -1038,7 +1163,7 @@ def main() -> int:
     else:
         logger.warning("YOUTUBE_VIDEO_ID not set; live chat leaderboard listener disabled.")
 
-    renderer = FrameRenderer()
+    renderer = FrameRenderer(ratio=args.ratio)
     intro_img = renderer.load_or_generate_slide(SLIDE_INTRO_PATH, is_intro=True)
     outro_img = renderer.load_or_generate_slide(SLIDE_OUTRO_PATH, is_intro=False)
 
@@ -1049,8 +1174,8 @@ def main() -> int:
         audio_wav = Path(tmpdir) / "session_audio.wav"
         build_session_audio_wav(audio_wav, num_questions=total_q)
 
-        cmd = build_ffmpeg_command(audio_wav_path=audio_wav, test_mode=test_mode, stream_key=stream_key)
-        logger.info("Starting FFmpeg 9:16 (%dx%d, %s mode)...", WIDTH, HEIGHT, "TEST MP4" if test_mode else "LIVE RTMP")
+        cmd = build_ffmpeg_command(audio_wav_path=audio_wav, test_mode=test_mode, stream_key=stream_key, width=renderer.width, height=renderer.height)
+        logger.info("Starting FFmpeg %s (%dx%d, %s mode)...", args.ratio, renderer.width, renderer.height, "TEST MP4" if test_mode else "LIVE RTMP")
 
         proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
         assert proc.stdin is not None
