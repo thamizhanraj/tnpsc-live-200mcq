@@ -70,7 +70,7 @@ COLOR_BAR_BG = (60, 26, 42)        # Progress bar track
 COLOR_RED = (239, 68, 68)          # Low-time countdown accent
 
 ANSWER_WITH_QNUM_REGEX = re.compile(
-    r"^\s*(?:q(?:uestion)?\s*|#\s*)?(\d{1,4})\s*[\)\.\:\-\s]+(?:option\s*)?([a-dA-D])\s*[\)\.\:\-]?\s*$",
+    r"^\s*(?:q(?:uestion)?\s*|#\s*)?(\d{1,4})\s*[\)\.\:\-\s]*(?:option\s*)?([a-dA-D])\s*[\)\.\:\-]?\s*$",
     re.IGNORECASE,
 )
 ANSWER_ONLY_REGEX = re.compile(
@@ -474,46 +474,77 @@ class LeaderboardManager:
 
 
 class YouTubeChatListener(threading.Thread):
-    """Background daemon thread polling YouTube Live Chat via pytchat with reconnection."""
+    """Background daemon reading YouTube Live Chat via chat-downloader (primary) with pytchat fallback."""
 
     def __init__(self, video_id: str, leaderboard: LeaderboardManager, stop_event: threading.Event) -> None:
         super().__init__(daemon=True)
-        self.video_id = video_id
+        self.video_id = video_id.strip()
         self.leaderboard = leaderboard
         self.stop_event = stop_event
 
-    def run(self) -> None:
+    def _run_chat_downloader(self) -> bool:
+        """Use chat-downloader (no auth, avoids pytchat's m.youtube.com 302 channel_id bug)."""
         try:
-            import pytchat
+            from chat_downloader import ChatDownloader
         except ImportError:
-            logger.error("pytchat is not installed; live chat leaderboard disabled.")
-            return
+            logger.warning("chat-downloader not installed; falling back to pytchat.")
+            return False
 
+        url = f"https://www.youtube.com/watch?v={self.video_id}"
+        logger.info("Connecting chat-downloader to YouTube Live: %s", url)
+        downloader = ChatDownloader()
+        chat = downloader.get_chat(url, chat_type="live")
+        logger.info("chat-downloader connected! Listening for comments (e.g. 14a, 14 A, 15.a, a)...")
+
+        for message in chat:
+            if self.stop_event.is_set():
+                break
+            author = message.get("author") or {}
+            author_name = author.get("name") or "Student"
+            author_id = author.get("id") or author_name
+            text = message.get("message") or ""
+            self.leaderboard.record_comment(author_id, author_name, text)
+        return True
+
+    def _run_pytchat(self) -> None:
+        import pytchat
+
+        logger.info("Connecting pytchat fallback to video ID: %s", self.video_id)
+        chat = pytchat.create(video_id=self.video_id, interruptable=False)
+        try:
+            logger.info("pytchat connected! Listening for comments...")
+            while chat.is_alive() and not self.stop_event.is_set():
+                for item in chat.get().sync_items():
+                    author_id = getattr(item.author, "channelId", None) or getattr(item.author, "name", "unknown")
+                    author_name = getattr(item.author, "name", "Student")
+                    text = getattr(item, "message", "")
+                    self.leaderboard.record_comment(author_id, author_name, text)
+                self.stop_event.wait(0.35)
+        finally:
+            try:
+                chat.terminate()
+            except Exception:
+                pass
+
+    def run(self) -> None:
         backoff = 3
         while not self.stop_event.is_set():
-            chat = None
             try:
-                logger.info("Connecting pytchat to YouTube video ID: %s", self.video_id)
-                chat = pytchat.create(video_id=self.video_id, interruptable=False)
-                logger.info("pytchat connected! Listening for QNo+Answer comments (e.g. 1 A)...")
-                backoff = 3
-                while chat.is_alive() and not self.stop_event.is_set():
-                    for item in chat.get().sync_items():
-                        author_id = getattr(item.author, "channelId", None) or getattr(item.author, "name", "unknown")
-                        author_name = getattr(item.author, "name", "Student")
-                        message = getattr(item, "message", "")
-                        self.leaderboard.record_comment(author_id, author_name, message)
-                    self.stop_event.wait(0.35)
-                if not self.stop_event.is_set():
-                    logger.warning("pytchat stream ended; reconnecting in %ds...", backoff)
+                ok = self._run_chat_downloader()
+                if ok:
+                    backoff = 3
+                    if not self.stop_event.is_set():
+                        logger.warning("chat-downloader ended; reconnecting in %ds...", backoff)
+                else:
+                    self._run_pytchat()
+                    backoff = 3
             except Exception as exc:
-                logger.warning("pytchat error (%s); retrying in %ds...", exc, backoff)
-            finally:
-                if chat is not None:
-                    try:
-                        chat.terminate()
-                    except Exception:
-                        pass
+                logger.warning("Live chat error (%s); trying pytchat fallback...", exc)
+                try:
+                    self._run_pytchat()
+                    backoff = 3
+                except Exception as exc2:
+                    logger.warning("pytchat fallback error (%s); retrying in %ds...", exc2, backoff)
             if not self.stop_event.is_set():
                 self.stop_event.wait(backoff)
                 backoff = min(backoff * 2, 30)
@@ -1083,7 +1114,7 @@ def build_ffmpeg_command(audio_wav_path: Path, test_mode: bool, stream_key: str,
         "-i", str(audio_wav_path),
         "-c:v", "libx264",
         "-preset", "veryfast",
-        "-tune", "stillimage",
+        "-x264-params", "nal-hrd=cbr:force-cfr=1",
         "-pix_fmt", "yuv420p",
         "-g", str(FPS * 2),
         "-c:a", "aac",
@@ -1098,7 +1129,7 @@ def build_ffmpeg_command(audio_wav_path: Path, test_mode: bool, stream_key: str,
         cmd += ["-f", "mp4", "-movflags", "+faststart", out_file]
     else:
         rtmp_url = f"rtmp://a.rtmp.youtube.com/live2/{stream_key}"
-        cmd += ["-b:v", "2500k", "-maxrate", "2500k", "-bufsize", "5000k", "-f", "flv", rtmp_url]
+        cmd += ["-b:v", "2500k", "-minrate", "2500k", "-maxrate", "2500k", "-bufsize", "5000k", "-f", "flv", rtmp_url]
 
     return cmd
 
