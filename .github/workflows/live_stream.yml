@@ -1,8 +1,16 @@
-name: TNPSC Live Stream (Manual 9:16 Vertical)
+name: TNPSC Live Stream (Manual 16:9 / 9:16)
 
 on:
   workflow_dispatch:
     inputs:
+      ratio:
+        description: 'Aspect ratio (16:9 recommended for YouTube Dual Format)'
+        required: true
+        type: choice
+        default: '16:9'
+        options:
+          - '16:9'
+          - '9:16'
       question_limit:
         description: 'Number of fresh MCQs to stream (e.g., 200, 500, 1000)'
         required: true
@@ -43,12 +51,13 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Run TNPSC 9:16 Live Stream
+      - name: Run TNPSC Live Stream
         env:
           YOUTUBE_STREAM_KEY: ${{ secrets.YOUTUBE_STREAM_KEY }}
           YOUTUBE_VIDEO_ID: ${{ secrets.YOUTUBE_VIDEO_ID }}
           QUESTION_LIMIT: ${{ github.event.inputs.question_limit }}
-        run: python stream.py --limit "${QUESTION_LIMIT:-500}"
+          RATIO: ${{ github.event.inputs.ratio }}
+        run: python stream.py --ratio "${RATIO:-16:9}" --limit "${QUESTION_LIMIT:-500}"
 
       - name: Commit and push updated used_questions.json
         if: always()
