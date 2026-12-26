@@ -474,7 +474,7 @@ class LeaderboardManager:
 
 
 class YouTubeChatListener(threading.Thread):
-    """Background daemon reading YouTube Live Chat via chat-downloader (primary) with pytchat fallback."""
+    """Background daemon reading YouTube Live Chat via chat-downloader (primary) with resilient pytchat fallback."""
 
     def __init__(self, video_id: str, leaderboard: LeaderboardManager, stop_event: threading.Event) -> None:
         super().__init__(daemon=True)
@@ -483,7 +483,6 @@ class YouTubeChatListener(threading.Thread):
         self.stop_event = stop_event
 
     def _run_chat_downloader(self) -> bool:
-        """Use chat-downloader (no auth, avoids pytchat's m.youtube.com 302 channel_id bug)."""
         try:
             from chat_downloader import ChatDownloader
         except ImportError:
@@ -494,7 +493,7 @@ class YouTubeChatListener(threading.Thread):
         logger.info("Connecting chat-downloader to YouTube Live: %s", url)
         downloader = ChatDownloader()
         chat = downloader.get_chat(url, chat_type="live")
-        logger.info("chat-downloader connected! Listening for comments (e.g. 14a, 14 A, 15.a, a)...")
+        logger.info("chat-downloader connected! Listening for comments...")
 
         for message in chat:
             if self.stop_event.is_set():
@@ -509,17 +508,39 @@ class YouTubeChatListener(threading.Thread):
     def _run_pytchat(self) -> None:
         import pytchat
 
-        logger.info("Connecting pytchat fallback to video ID: %s", self.video_id)
-        chat = pytchat.create(video_id=self.video_id, interruptable=False)
+        logger.info("Connecting pytchat to video ID: %s", self.video_id)
+        chat = pytchat.create(
+            video_id=self.video_id,
+            interruptable=False,
+            force_replay=False,
+        )
         try:
             logger.info("pytchat connected! Listening for comments...")
             while chat.is_alive() and not self.stop_event.is_set():
-                for item in chat.get().sync_items():
-                    author_id = getattr(item.author, "channelId", None) or getattr(item.author, "name", "unknown")
-                    author_name = getattr(item.author, "name", "Student")
-                    text = getattr(item, "message", "")
-                    self.leaderboard.record_comment(author_id, author_name, text)
-                self.stop_event.wait(0.35)
+                try:
+                    data = chat.get()
+                    for item in data.sync_items():
+                        author_id = (
+                            getattr(item.author, "channelId", None)
+                            or getattr(item.author, "name", "unknown")
+                        )
+                        author_name = getattr(item.author, "name", "Student")
+                        text = getattr(item, "message", "")
+                        self.leaderboard.record_comment(author_id, author_name, text)
+                except Exception as inner_exc:
+                    logger.warning("pytchat item fetch error: %s", inner_exc)
+                    break
+
+                # Poll every 1.2s instead of 0.35s to avoid YouTube throttling
+                self.stop_event.wait(1.2)
+
+            if not self.stop_event.is_set():
+                try:
+                    chat.raise_for_status()
+                except Exception as status_exc:
+                    logger.warning("pytchat stopped with status: %s", status_exc)
+                else:
+                    logger.warning("pytchat session ended unexpectedly (is_alive=False).")
         finally:
             try:
                 chat.terminate()
@@ -528,26 +549,32 @@ class YouTubeChatListener(threading.Thread):
 
     def run(self) -> None:
         backoff = 3
+        use_chat_downloader = True
+
         while not self.stop_event.is_set():
             try:
-                ok = self._run_chat_downloader()
-                if ok:
+                if use_chat_downloader:
+                    ok = self._run_chat_downloader()
+                    if not ok:
+                        use_chat_downloader = False
+                        continue
                     backoff = 3
-                    if not self.stop_event.is_set():
-                        logger.warning("chat-downloader ended; reconnecting in %ds...", backoff)
                 else:
                     self._run_pytchat()
-                    backoff = 3
+                    # Re-check quickly if pytchat dropped, then back off gradually
+                    backoff = min(backoff + 2, 20)
             except Exception as exc:
-                logger.warning("Live chat error (%s); trying pytchat fallback...", exc)
-                try:
-                    self._run_pytchat()
-                    backoff = 3
-                except Exception as exc2:
-                    logger.warning("pytchat fallback error (%s); retrying in %ds...", exc2, backoff)
+                logger.warning(
+                    "%s error (%s); switching/retrying in %ds...",
+                    "chat-downloader" if use_chat_downloader else "pytchat",
+                    exc,
+                    backoff,
+                )
+                use_chat_downloader = not use_chat_downloader
+                backoff = min(backoff * 2, 30)
+
             if not self.stop_event.is_set():
                 self.stop_event.wait(backoff)
-                backoff = min(backoff * 2, 30)
 
 
 # ---------------------------------------------------------------------------
@@ -1240,7 +1267,7 @@ def main() -> int:
                     revealed=False,
                 )
 
-                # 12-second countdown
+                # 15-second countdown
                 for f in range(total_cd_frames):
                     remaining_ratio = 1.0 - (f / max(1, total_cd_frames - 1))
                     remaining_secs = max(0, COUNTDOWN_SECONDS - (f // FPS))
@@ -1259,7 +1286,7 @@ def main() -> int:
                     u_cnt, c_cnt = leaderboard.get_stats()
                     logger.info("Live leaderboard — %d student(s), %d total correct answer(s).", u_cnt, c_cnt)
 
-                # 5-second answer reveal
+                # 8-second answer reveal
                 updated_top_10 = leaderboard.get_top_10()
                 base_rev_img = renderer.render_question_base(
                     q_index=idx,
