@@ -1070,12 +1070,13 @@ class FrameRenderer:
             o_tf = load_font(self.tamil_font_path, 22 if self.ratio == "16:9" else 21)
             o_lf = load_font(self.latin_font_path, 21 if self.ratio == "16:9" else 20)
             o_lines = wrap_mixed_text(draw, opt_text, o_tf, o_lf, max_ow, max_lines=2)
-            if len(o_lines) == 1:
-                draw_mixed_text(draw, (ox0 + slide_x + 70, kc_y), o_lines[0], o_tf, o_lf, txt_fg, anchor="lm")
-            else:
+            if len(o_lines) > 1:
                 o_tf = load_font(self.tamil_font_path, 18)
                 o_lf = load_font(self.latin_font_path, 17)
                 o_lines = wrap_mixed_text(draw, opt_text, o_tf, o_lf, max_ow, max_lines=2)
+            if len(o_lines) == 1:
+                draw_mixed_text(draw, (ox0 + slide_x + 70, kc_y), o_lines[0], o_tf, o_lf, txt_fg, anchor="lm")
+            elif len(o_lines) >= 2:
                 draw_mixed_text(draw, (ox0 + slide_x + 70, kc_y - 12), o_lines[0], o_tf, o_lf, txt_fg, anchor="lm")
                 draw_mixed_text(draw, (ox0 + slide_x + 70, kc_y + 12), o_lines[1], o_tf, o_lf, txt_fg, anchor="lm")
 
